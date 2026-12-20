@@ -1,0 +1,102 @@
+{
+	"geode": "5.11.2",
+	"gd": {
+		"win": "2.2081"
+	},
+	"id": "local.frame-counter",
+	"name": "Frame Counter",
+	"version": "v1.0.0",
+	"developer": "You",
+	"description": "Shows the current physics tick, rendered frame, level time and the tick you last died on while playing a level.",
+	"settings": {
+		"display-title": {
+			"type": "title",
+			"name": "What to show"
+		},
+		"enabled": {
+			"type": "bool",
+			"default": true,
+			"name": "Enabled",
+			"description": "Show the frame counter while playing levels."
+		},
+		"show-ticks": {
+			"type": "bool",
+			"default": true,
+			"name": "Show Tick",
+			"description": "The physics tick of the current attempt (GD runs physics at 240 ticks per second). This is the same 'frame' number that macro bots use, and it rewinds correctly when you respawn at a checkpoint in practice mode."
+		},
+		"show-frames": {
+			"type": "bool",
+			"default": false,
+			"name": "Show Rendered Frames",
+			"description": "How many frames have been drawn on screen since the attempt (or practice respawn) started. Depends on your FPS."
+		},
+		"show-time": {
+			"type": "bool",
+			"default": false,
+			"name": "Show Time",
+			"description": "In-level time of the current attempt, in seconds."
+		},
+		"show-death": {
+			"type": "bool",
+			"default": true,
+			"name": "Show Death Tick",
+			"description": "The tick you died on in your last death. Stays on screen after you respawn so you can read it."
+		},
+		"practice-only": {
+			"type": "bool",
+			"default": false,
+			"name": "Practice Mode Only",
+			"description": "Only show the counter while in practice mode."
+		},
+		"look-title": {
+			"type": "title",
+			"name": "Look"
+		},
+		"position": {
+			"type": "string",
+			"default": "Bottom Left",
+			"name": "Position",
+			"description": "Which corner of the screen the counter sits in.",
+			"one-of": ["Top Left", "Top Right", "Bottom Left", "Bottom Right"]
+		},
+		"single-line": {
+			"type": "bool",
+			"default": false,
+			"name": "Single Line",
+			"description": "Put everything on one line instead of stacking it."
+		},
+		"font": {
+			"type": "string",
+			"default": "Big Font",
+			"name": "Font",
+			"one-of": ["Big Font", "Chat Font", "Gold Font"]
+		},
+		"scale": {
+			"type": "float",
+			"default": 0.4,
+			"min": 0.1,
+			"max": 1.5,
+			"name": "Scale",
+			"control": {
+				"slider": true,
+				"slider-step": 0.05
+			}
+		},
+		"opacity": {
+			"type": "int",
+			"default": 180,
+			"min": 0,
+			"max": 255,
+			"name": "Opacity",
+			"control": {
+				"slider": true
+			}
+		},
+		"color": {
+			"type": "rgb",
+			"default": [255, 255, 255],
+			"name": "Text Color"
+		}
+	}
+}
