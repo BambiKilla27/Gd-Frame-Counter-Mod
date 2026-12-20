@@ -114,6 +114,7 @@ struct Config {
     int budgetMs = 50;
 
     // circles
+    bool replayOnly = true;
     bool showCircles = true;
     bool circlesAlways = false;
     bool labelsBeside = true;
@@ -156,51 +157,65 @@ struct Config {
     }
 };
 
-static Config readConfig() {
+// Set when the running mod.json doesn't have a setting this code expects
+// (happens if main.cpp was updated but mod.json wasn't).
+static bool g_settingsOutdated = false;
+
+template <class T>
+static T settingOr(char const* key, T fallback) {
     auto mod = Mod::get();
+    if (!mod->hasSetting(key)) {
+        g_settingsOutdated = true;
+        return fallback;
+    }
+    return mod->getSettingValue<T>(key);
+}
+
+static Config readConfig() {
     Config c;
-    c.enabled      = mod->getSettingValue<bool>("enabled");
-    c.showTicks    = mod->getSettingValue<bool>("show-ticks");
-    c.showFrames   = mod->getSettingValue<bool>("show-frames");
-    c.showTime     = mod->getSettingValue<bool>("show-time");
-    c.showDeath    = mod->getSettingValue<bool>("show-death");
-    c.practiceOnly = mod->getSettingValue<bool>("practice-only");
-    c.singleLine   = mod->getSettingValue<bool>("single-line");
-    c.position     = mod->getSettingValue<std::string>("position");
-    c.font         = mod->getSettingValue<std::string>("font");
-    c.scale        = static_cast<float>(mod->getSettingValue<double>("scale"));
+    c.enabled      = settingOr<bool>("enabled", true);
+    c.showTicks    = settingOr<bool>("show-ticks", true);
+    c.showFrames   = settingOr<bool>("show-frames", false);
+    c.showTime     = settingOr<bool>("show-time", false);
+    c.showDeath    = settingOr<bool>("show-death", true);
+    c.practiceOnly = settingOr<bool>("practice-only", false);
+    c.singleLine   = settingOr<bool>("single-line", false);
+    c.position     = settingOr<std::string>("position", std::string("Bottom Left"));
+    c.font         = settingOr<std::string>("font", std::string("Big Font"));
+    c.scale        = static_cast<float>(settingOr<double>("scale", 0.4));
     c.opacity      = static_cast<GLubyte>(
-        std::clamp<int64_t>(mod->getSettingValue<int64_t>("opacity"), 0, 255)
+        std::clamp<int64_t>(settingOr<int64_t>("opacity", int64_t(180)), 0, 255)
     );
-    c.color        = mod->getSettingValue<ccColor3B>("color");
+    c.color        = settingOr<ccColor3B>("color", ccColor3B{255, 255, 255});
 
-    c.minRange        = static_cast<int>(mod->getSettingValue<int64_t>("fw-min"));
-    c.maxRange        = static_cast<int>(mod->getSettingValue<int64_t>("fw-max"));
+    c.minRange        = static_cast<int>(settingOr<int64_t>("fw-min", int64_t(1)));
+    c.maxRange        = static_cast<int>(settingOr<int64_t>("fw-max", int64_t(20)));
     if (c.maxRange < c.minRange) std::swap(c.minRange, c.maxRange);
-    c.maxSurvive      = static_cast<int>(mod->getSettingValue<int64_t>("fw-max-survive"));
-    c.grace           = static_cast<int>(mod->getSettingValue<int64_t>("fw-grace"));
-    c.analyzeReleases = mod->getSettingValue<bool>("fw-analyze-releases");
-    c.budgetMs        = static_cast<int>(mod->getSettingValue<int64_t>("fw-speed"));
+    c.maxSurvive      = static_cast<int>(settingOr<int64_t>("fw-max-survive", int64_t(240)));
+    c.grace           = static_cast<int>(settingOr<int64_t>("fw-grace", int64_t(15)));
+    c.analyzeReleases = settingOr<bool>("fw-analyze-releases", true);
+    c.budgetMs        = static_cast<int>(settingOr<int64_t>("fw-speed", int64_t(50)));
 
-    c.showCircles     = mod->getSettingValue<bool>("fw-show-circles");
-    c.circlesAlways   = mod->getSettingValue<std::string>("fw-circles-mode") == "Always";
-    c.labelsBeside    = mod->getSettingValue<std::string>("fw-label-position") != "Above / Below";
-    c.showPresses     = mod->getSettingValue<bool>("fw-show-presses");
-    c.showReleases    = mod->getSettingValue<bool>("fw-show-releases");
-    c.showUnknown     = mod->getSettingValue<bool>("fw-show-unknown");
-    c.showCapped      = mod->getSettingValue<bool>("fw-show-capped");
-    c.circleSize      = static_cast<float>(mod->getSettingValue<double>("fw-circle-size"));
-    c.circleLabelScale = static_cast<float>(mod->getSettingValue<double>("fw-label-scale"));
+    c.replayOnly      = settingOr<bool>("fw-replay-only", true);
+    c.showCircles     = settingOr<bool>("fw-show-circles", true);
+    c.circlesAlways   = settingOr<std::string>("fw-circles-mode", std::string("Appear as you pass")) == "Always";
+    c.labelsBeside    = settingOr<std::string>("fw-label-position", std::string("Left / Right")) != "Above / Below";
+    c.showPresses     = settingOr<bool>("fw-show-presses", true);
+    c.showReleases    = settingOr<bool>("fw-show-releases", true);
+    c.showUnknown     = settingOr<bool>("fw-show-unknown", true);
+    c.showCapped      = settingOr<bool>("fw-show-capped", false);
+    c.circleSize      = static_cast<float>(settingOr<double>("fw-circle-size", 7.0));
+    c.circleLabelScale = static_cast<float>(settingOr<double>("fw-label-scale", 0.35));
 
-    c.showCounter     = mod->getSettingValue<bool>("fw-show-counter");
-    c.buckets         = mod->getSettingValue<std::string>("fw-buckets");
-    c.counterRight    = mod->getSettingValue<std::string>("fw-counter-side") == "Right";
-    c.counterScale    = static_cast<float>(mod->getSettingValue<double>("fw-counter-scale"));
-    c.showTotal       = mod->getSettingValue<bool>("fw-show-total");
-    c.showLast        = mod->getSettingValue<bool>("fw-show-last");
-    c.lastScale       = static_cast<float>(mod->getSettingValue<double>("fw-last-scale"));
-    c.ding            = mod->getSettingValue<bool>("fw-ding");
-    c.dingVolume      = static_cast<float>(mod->getSettingValue<double>("fw-ding-volume"));
+    c.showCounter     = settingOr<bool>("fw-show-counter", true);
+    c.buckets         = settingOr<std::string>("fw-buckets", std::string("1,2,3,4,5,6,8,10,12,15,20"));
+    c.counterRight    = settingOr<std::string>("fw-counter-side", std::string("Left")) == "Right";
+    c.counterScale    = static_cast<float>(settingOr<double>("fw-counter-scale", 0.45));
+    c.showTotal       = settingOr<bool>("fw-show-total", true);
+    c.showLast        = settingOr<bool>("fw-show-last", false);
+    c.lastScale       = static_cast<float>(settingOr<double>("fw-last-scale", 0.8));
+    c.ding            = settingOr<bool>("fw-ding", true);
+    c.dingVolume      = static_cast<float>(settingOr<double>("fw-ding-volume", 0.6));
     return c;
 }
 
@@ -257,6 +272,7 @@ struct InputEvent {
     bool flag = false;     // 3rd handleButton argument, passed back unchanged
     float x = 0.f;         // player position when the input happened
     float y = 0.f;
+    bool holdMode = true;  // player was in a mode where releasing matters (ship, wave, robot, swing)
 
     // analysis results
     int status = 0;        // 0 = not analyzed, 1 = analyzed, 2 = unknown (desync)
@@ -360,11 +376,12 @@ public:
         std::filesystem::create_directories(Mod::get()->getSaveDir(), ec);
         std::ofstream out(runPath());
         if (!out) return;
-        out << "FW1 " << run.size() << "\n";
+        out << "FW2 " << run.size() << "\n";
         for (auto const& e : run) {
             out << e.tick << ' ' << (e.down ? 1 : 0) << ' ' << e.button << ' ' << (e.flag ? 1 : 0)
                 << ' ' << e.x << ' ' << e.y << ' ' << e.status << ' ' << e.early << ' ' << e.late
-                << ' ' << (e.earlyCapped ? 1 : 0) << ' ' << (e.lateCapped ? 1 : 0) << "\n";
+                << ' ' << (e.earlyCapped ? 1 : 0) << ' ' << (e.lateCapped ? 1 : 0)
+                << ' ' << (e.holdMode ? 1 : 0) << "\n";
         }
     }
 
@@ -375,7 +392,8 @@ public:
         std::string magic;
         size_t count = 0;
         in >> magic >> count;
-        if (magic != "FW1") return;
+        if (magic != "FW1" && magic != "FW2") return;
+        bool v2 = magic == "FW2";
         for (size_t i = 0; i < count; ++i) {
             InputEvent e;
             int down = 0, flag = 0, ec = 0, lc = 0;
@@ -386,6 +404,11 @@ public:
             e.flag = flag != 0;
             e.earlyCapped = ec != 0;
             e.lateCapped = lc != 0;
+            if (v2) {
+                int hm = 1;
+                if (!(in >> hm)) break;
+                e.holdMode = hm != 0;
+            }
             run.push_back(e);
         }
         resultsVersion++;
@@ -410,6 +433,11 @@ public:
         return pl->m_player1;
     }
 
+    static bool releaseMatters(PlayerObject* p) {
+        if (!p) return true;
+        return p->m_isShip || p->m_isDart || p->m_isRobot || p->m_isSwing;
+    }
+
     void recordInput(PlayLayer* pl, bool down, int button, bool flag) {
         if (!down) {
             // a release with nothing pressed before it (e.g. from clicking the
@@ -431,7 +459,10 @@ public:
         if (auto p = playerFor(pl, flag)) {
             e.x = p->getPositionX();
             e.y = p->getPositionY();
+            e.holdMode = releaseMatters(p);
         }
+        // left/right in platformer always matter
+        if (button != 1) e.holdMode = true;
         live.push_back(e);
     }
 
@@ -454,6 +485,7 @@ public:
                 if (auto p = playerFor(pl, e.flag)) {
                     run[injectIdx].x = p->getPositionX();
                     run[injectIdx].y = p->getPositionY();
+                    run[injectIdx].holdMode = e.button != 1 || releaseMatters(p);
                 }
             }
             injecting = true;
@@ -494,7 +526,7 @@ public:
     int savedJumps = 0;
 
     bool isAnalyzable(size_t i) const {
-        return run[i].down || analyzeReleases;
+        return run[i].down || (analyzeReleases && run[i].holdMode);
     }
 
     size_t nextAnalyzable(size_t from) const {
@@ -1082,7 +1114,8 @@ public:
 // ---------------------------------------------------------------------------
 
 static bool passesTypeFilter(InputEvent const& e, Config const& cfg) {
-    return e.down ? cfg.showPresses : cfg.showReleases;
+    if (e.down) return cfg.showPresses;
+    return cfg.showReleases && e.holdMode;
 }
 
 // analyzed, within the frame range and not filtered out
@@ -1432,7 +1465,8 @@ protected:
         m_lastLabel->setString(text.c_str());
         m_lastLabel->setColor(windowColor(w, m_config.maxRange));
 
-        if (live && m_config.ding && dings < 3) {
+        bool active = !m_config.replayOnly || FW::get().replaying;
+        if (live && active && m_config.ding && dings < 3) {
             dings++;
             Ding::get().play(w, m_config.maxRange, m_config.dingVolume);
         }
@@ -1470,8 +1504,11 @@ protected:
                 break;
             }
         }
-        m_tally->setVisible(m_config.showCounter && hasResults);
-        m_lastLabel->setVisible(m_config.showLast && hasResults && m_passIdx > 0);
+        // by default nothing shows unless the recorded run is being replayed
+        bool active = !m_config.replayOnly || fw.replaying;
+        if (m_overlay) m_overlay->setVisible(active);
+        m_tally->setVisible(active && m_config.showCounter && hasResults);
+        m_lastLabel->setVisible(active && m_config.showLast && hasResults && m_passIdx > 0);
     }
 
 public:
@@ -1647,6 +1684,16 @@ class $modify(FWPlayLayer, PlayLayer) {
         fw.load();
 
         if (!PlayLayer::init(level, useReplay, dontCreateObjects)) return false;
+
+        readConfig();
+        static bool warned = false;
+        if (g_settingsOutdated && !warned) {
+            warned = true;
+            Notification::create(
+                "Frame Counter: mod.json is out of date - upload the new mod.json and rebuild",
+                NotificationIcon::Warning, 6.f
+            )->show();
+        }
 
         if (auto node = FrameCounterNode::create()) {
             this->addChild(node, 1000);
