@@ -1,75 +1,918 @@
-// Frame Counter - a Geode mod for Geometry Dash 2.2081
+// Frame Counter & Frame Windows - a Geode mod for Geometry Dash 2.2081
 //
-// Shows, while playing a level:
-//   Tick   - the physics tick of the attempt (GJGameState::m_currentProgress).
-//            GD 2.2 runs physics at 240 ticks/s; this is the "frame" bots use,
-//            and it is restored correctly when loading a practice checkpoint.
-//   Frame  - rendered frames since the attempt / practice respawn started.
-//   Time   - in-level time of the attempt (GJGameState::m_levelTime).
-//   Died   - the tick of your most recent death (kept after respawning).
+// 1. Frame counter: tick / rendered frames / time / death tick in a corner.
+// 2. Frame windows: record a run, analyze it, then replay it with a circle at
+//    every click/release showing how many 240 Hz ticks you could have pressed
+//    on and still survived, plus a side counter colored purple (easy) to
+//    red (1 frame).
+//
+// How the analysis works:
+//   The recorded run is replayed tick by tick in practice mode. Shortly before
+//   each input a practice checkpoint is taken. From that checkpoint the input
+//   is re-simulated moved 1, 2, 3... ticks earlier and later (a press moves
+//   together with its release) until the player dies within the "survive
+//   ticks" window. window = earliest-ok + latest-ok + 1.
 
 #include <Geode/Geode.hpp>
 #include <Geode/modify/PlayLayer.hpp>
+#include <Geode/modify/GJBaseGameLayer.hpp>
+#include <Geode/modify/PauseLayer.hpp>
+#include <Geode/modify/CCScheduler.hpp>
+#include <Geode/modify/GameStatsManager.hpp>
 
 #include <algorithm>
+#include <chrono>
+#include <cmath>
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <limits>
+#include <map>
 #include <optional>
 #include <string>
+#include <utility>
+#include <vector>
 
 using namespace geode::prelude;
 
-namespace {
-    struct Config {
-        bool enabled = true;
-        bool showTicks = true;
-        bool showFrames = false;
-        bool showTime = false;
-        bool showDeath = true;
-        bool practiceOnly = false;
-        bool singleLine = false;
-        std::string position = "Bottom Left";
-        std::string font = "Big Font";
-        float scale = 0.4f;
-        GLubyte opacity = 180;
-        ccColor3B color = {255, 255, 255};
-    };
+// ---------------------------------------------------------------------------
+// helpers
+// ---------------------------------------------------------------------------
 
-    Config readConfig() {
-        auto mod = Mod::get();
-        Config c;
-        c.enabled      = mod->getSettingValue<bool>("enabled");
-        c.showTicks    = mod->getSettingValue<bool>("show-ticks");
-        c.showFrames   = mod->getSettingValue<bool>("show-frames");
-        c.showTime     = mod->getSettingValue<bool>("show-time");
-        c.showDeath    = mod->getSettingValue<bool>("show-death");
-        c.practiceOnly = mod->getSettingValue<bool>("practice-only");
-        c.singleLine   = mod->getSettingValue<bool>("single-line");
-        c.position     = mod->getSettingValue<std::string>("position");
-        c.font         = mod->getSettingValue<std::string>("font");
-        c.scale        = static_cast<float>(mod->getSettingValue<double>("scale"));
-        c.opacity      = static_cast<GLubyte>(
-            std::clamp<int64_t>(mod->getSettingValue<int64_t>("opacity"), 0, 255)
-        );
-        c.color        = mod->getSettingValue<ccColor3B>("color");
+namespace {
+    // The 240 Hz tick that is about to be processed.
+    int currentTick(PlayLayer* pl) {
+        return static_cast<int>(std::floor(pl->m_gameState.m_levelTime * 240.0 + 0.25)) + 1;
+    }
+
+    ccColor3B hueColor(float hueDeg) {
+        float h = std::fmod(hueDeg, 360.f);
+        if (h < 0.f) h += 360.f;
+        h /= 60.f;
+        int i = static_cast<int>(h);
+        float f = h - static_cast<float>(i);
+        float q = 1.f - f;
+        float r = 0.f, g = 0.f, b = 0.f;
+        switch (i) {
+            case 0: r = 1.f; g = f;   b = 0.f; break;
+            case 1: r = q;   g = 1.f; b = 0.f; break;
+            case 2: r = 0.f; g = 1.f; b = f;   break;
+            case 3: r = 0.f; g = q;   b = 1.f; break;
+            case 4: r = f;   g = 0.f; b = 1.f; break;
+            default: r = 1.f; g = 0.f; b = q;  break;
+        }
+        ccColor3B c;
+        c.r = static_cast<GLubyte>(r * 255.f);
+        c.g = static_cast<GLubyte>(g * 255.f);
+        c.b = static_cast<GLubyte>(b * 255.f);
         return c;
     }
 
-    char const* fontFile(std::string const& name) {
-        if (name == "Chat Font") return "chatFont.fnt";
-        if (name == "Gold Font") return "goldFont.fnt";
-        return "bigFont.fnt";
+    // 1 tick = red, maxRange ticks or more = purple
+    ccColor3B windowColor(int window, int maxRange) {
+        int m = std::max(2, maxRange);
+        float t = std::clamp(static_cast<float>(window - 1) / static_cast<float>(m - 1), 0.f, 1.f);
+        return hueColor(280.f * t);
+    }
+
+    ccColor4F toColor4F(ccColor3B c, float a) {
+        ccColor4F out;
+        out.r = c.r / 255.f;
+        out.g = c.g / 255.f;
+        out.b = c.b / 255.f;
+        out.a = a;
+        return out;
     }
 }
+
+// ---------------------------------------------------------------------------
+// settings
+// ---------------------------------------------------------------------------
+
+struct Config {
+    // counter
+    bool enabled = true;
+    bool showTicks = true;
+    bool showFrames = false;
+    bool showTime = false;
+    bool showDeath = true;
+    bool practiceOnly = false;
+    bool singleLine = false;
+    std::string position = "Bottom Left";
+    std::string font = "Big Font";
+    float scale = 0.4f;
+    GLubyte opacity = 180;
+    ccColor3B color = {255, 255, 255};
+
+    // frame windows
+    int minRange = 1;
+    int maxRange = 20;
+    int lookahead = 60;
+    bool analyzeReleases = true;
+    int budgetMs = 50;
+    bool showCircles = true;
+    bool showPresses = true;
+    bool showReleases = true;
+    bool showUnknown = true;
+    float circleSize = 7.f;
+    float circleLabelScale = 0.35f;
+    bool showSide = true;
+    std::string sidePosition = "Right";
+    float sideScale = 0.8f;
+
+    std::string overlaySignature() const {
+        char buf[256];
+        std::snprintf(
+            buf, sizeof(buf), "%d|%d|%d|%d|%d|%d|%.3f|%.3f",
+            minRange, maxRange, showCircles, showPresses, showReleases, showUnknown,
+            circleSize, circleLabelScale
+        );
+        return buf;
+    }
+};
+
+static Config readConfig() {
+    auto mod = Mod::get();
+    Config c;
+    c.enabled      = mod->getSettingValue<bool>("enabled");
+    c.showTicks    = mod->getSettingValue<bool>("show-ticks");
+    c.showFrames   = mod->getSettingValue<bool>("show-frames");
+    c.showTime     = mod->getSettingValue<bool>("show-time");
+    c.showDeath    = mod->getSettingValue<bool>("show-death");
+    c.practiceOnly = mod->getSettingValue<bool>("practice-only");
+    c.singleLine   = mod->getSettingValue<bool>("single-line");
+    c.position     = mod->getSettingValue<std::string>("position");
+    c.font         = mod->getSettingValue<std::string>("font");
+    c.scale        = static_cast<float>(mod->getSettingValue<double>("scale"));
+    c.opacity      = static_cast<GLubyte>(
+        std::clamp<int64_t>(mod->getSettingValue<int64_t>("opacity"), 0, 255)
+    );
+    c.color        = mod->getSettingValue<ccColor3B>("color");
+
+    c.minRange        = static_cast<int>(mod->getSettingValue<int64_t>("fw-min"));
+    c.maxRange        = static_cast<int>(mod->getSettingValue<int64_t>("fw-max"));
+    if (c.maxRange < c.minRange) std::swap(c.minRange, c.maxRange);
+    c.lookahead       = static_cast<int>(mod->getSettingValue<int64_t>("fw-lookahead"));
+    c.analyzeReleases = mod->getSettingValue<bool>("fw-analyze-releases");
+    c.budgetMs        = static_cast<int>(mod->getSettingValue<int64_t>("fw-speed"));
+    c.showCircles     = mod->getSettingValue<bool>("fw-show-circles");
+    c.showPresses     = mod->getSettingValue<bool>("fw-show-presses");
+    c.showReleases    = mod->getSettingValue<bool>("fw-show-releases");
+    c.showUnknown     = mod->getSettingValue<bool>("fw-show-unknown");
+    c.circleSize      = static_cast<float>(mod->getSettingValue<double>("fw-circle-size"));
+    c.circleLabelScale = static_cast<float>(mod->getSettingValue<double>("fw-label-scale"));
+    c.showSide        = mod->getSettingValue<bool>("fw-show-side");
+    c.sidePosition    = mod->getSettingValue<std::string>("fw-side-position");
+    c.sideScale       = static_cast<float>(mod->getSettingValue<double>("fw-side-scale"));
+    return c;
+}
+
+static char const* fontFile(std::string const& name) {
+    if (name == "Chat Font") return "chatFont.fnt";
+    if (name == "Gold Font") return "goldFont.fnt";
+    return "bigFont.fnt";
+}
+
+// ---------------------------------------------------------------------------
+// recorded inputs
+// ---------------------------------------------------------------------------
+
+struct InputEvent {
+    int tick = 0;          // tick the input is processed on
+    bool down = false;     // press or release
+    int button = 1;        // GD button id (1 = jump, 2/3 = left/right)
+    bool flag = false;     // 3rd handleButton argument, passed back unchanged
+    float x = 0.f;         // player position when the input happened
+    float y = 0.f;
+
+    // analysis results
+    int status = 0;        // 0 = not analyzed, 1 = analyzed, 2 = unknown (desync)
+    int early = 0;
+    int late = 0;
+    bool earlyCapped = false;
+    bool lateCapped = false;
+
+    int window() const { return early + late + 1; }
+    bool capped() const { return earlyCapped || lateCapped; }
+};
+
+static bool sameKey(InputEvent const& a, InputEvent const& b) {
+    return a.button == b.button && a.flag == b.flag;
+}
+
+static size_t firstIndexAtOrAfter(std::vector<InputEvent> const& list, int tick) {
+    auto it = std::lower_bound(
+        list.begin(), list.end(), tick,
+        [](InputEvent const& e, int t) { return e.tick < t; }
+    );
+    return static_cast<size_t>(it - list.begin());
+}
+
+// ---------------------------------------------------------------------------
+// global state
+// ---------------------------------------------------------------------------
+
+class FW {
+public:
+    static FW& get() {
+        static FW instance;
+        return instance;
+    }
+
+    // modes
+    bool recording = false;
+    bool replaying = false;
+    bool analyzing = false;
+    bool pendingAnalyze = false;
+
+    // data
+    std::string levelKey;
+    std::vector<InputEvent> live;   // inputs of the attempt being recorded
+    std::vector<InputEvent> run;    // last completed run (+ analysis results)
+    int resultsVersion = 0;
+
+    // input injection (replay + simulation)
+    std::vector<InputEvent> const* injectList = nullptr;
+    size_t injectIdx = 0;
+    bool injecting = false;
+    int lastTick = -1;
+    std::vector<std::pair<int, bool>> pendingHolds;
+
+    // simulation flags
+    bool inSim = false;
+    bool simDied = false;
+    bool simEnd = false;
+
+    // analysis progress (for the on-screen label)
+    size_t progressDone = 0;
+    size_t progressTotal = 0;
+
+    // -----------------------------------------------------------------------
+    // files
+    // -----------------------------------------------------------------------
+
+    static std::string makeLevelKey(GJGameLevel* level) {
+        if (!level) return "unknown";
+        int id = level->m_levelID.value();
+        if (id > 0) return std::to_string(id);
+        std::string name = level->m_levelName.c_str();
+        return "local_" + std::to_string(std::hash<std::string>{}(name));
+    }
+
+    std::filesystem::path runPath() const {
+        return Mod::get()->getSaveDir() / ("run_" + levelKey + ".txt");
+    }
+
+    void save() {
+        std::error_code ec;
+        std::filesystem::create_directories(Mod::get()->getSaveDir(), ec);
+        std::ofstream out(runPath());
+        if (!out) return;
+        out << "FW1 " << run.size() << "\n";
+        for (auto const& e : run) {
+            out << e.tick << ' ' << (e.down ? 1 : 0) << ' ' << e.button << ' ' << (e.flag ? 1 : 0)
+                << ' ' << e.x << ' ' << e.y << ' ' << e.status << ' ' << e.early << ' ' << e.late
+                << ' ' << (e.earlyCapped ? 1 : 0) << ' ' << (e.lateCapped ? 1 : 0) << "\n";
+        }
+    }
+
+    void load() {
+        run.clear();
+        std::ifstream in(runPath());
+        if (!in) return;
+        std::string magic;
+        size_t count = 0;
+        in >> magic >> count;
+        if (magic != "FW1") return;
+        for (size_t i = 0; i < count; ++i) {
+            InputEvent e;
+            int down = 0, flag = 0, ec = 0, lc = 0;
+            if (!(in >> e.tick >> down >> e.button >> flag >> e.x >> e.y >> e.status >> e.early >> e.late >> ec >> lc)) {
+                break;
+            }
+            e.down = down != 0;
+            e.flag = flag != 0;
+            e.earlyCapped = ec != 0;
+            e.lateCapped = lc != 0;
+            run.push_back(e);
+        }
+        resultsVersion++;
+    }
+
+    void clearRun() {
+        run.clear();
+        std::error_code ec;
+        std::filesystem::remove(runPath(), ec);
+        resultsVersion++;
+    }
+
+    // -----------------------------------------------------------------------
+    // recording / injection
+    // -----------------------------------------------------------------------
+
+    static PlayerObject* playerFor(PlayLayer* pl, bool flag) {
+        // The binding names the 3rd handleButton argument "isPlayer1"
+        bool twoPlayers = pl->m_gameState.m_isDualMode ||
+                          (pl->m_levelSettings && pl->m_levelSettings->m_twoPlayerMode);
+        if (twoPlayers && !flag && pl->m_player2) return pl->m_player2;
+        return pl->m_player1;
+    }
+
+    void recordInput(PlayLayer* pl, bool down, int button, bool flag) {
+        InputEvent e;
+        e.tick = currentTick(pl);
+        e.down = down;
+        e.button = button;
+        e.flag = flag;
+        if (auto p = playerFor(pl, flag)) {
+            e.x = p->getPositionX();
+            e.y = p->getPositionY();
+        }
+        live.push_back(e);
+    }
+
+    void onNewTick(PlayLayer* pl, int tick) {
+        if (!pendingHolds.empty()) {
+            auto holds = std::move(pendingHolds);
+            pendingHolds.clear();
+            for (auto const& hold : holds) {
+                injecting = true;
+                pl->handleButton(true, hold.first, hold.second);
+                injecting = false;
+            }
+        }
+        if (!injectList) return;
+        auto const& list = *injectList;
+        while (injectIdx < list.size() && list[injectIdx].tick <= tick) {
+            auto const& e = list[injectIdx];
+            if (injectList == &run) {
+                // keep circle positions in sync with what the analysis saw
+                if (auto p = playerFor(pl, e.flag)) {
+                    run[injectIdx].x = p->getPositionX();
+                    run[injectIdx].y = p->getPositionY();
+                }
+            }
+            injecting = true;
+            pl->handleButton(e.down, e.button, e.flag);
+            injecting = false;
+            ++injectIdx;
+        }
+    }
+
+    void startReplayFrom(int tick) {
+        injectList = &run;
+        injectIdx = firstIndexAtOrAfter(run, tick);
+    }
+
+    // -----------------------------------------------------------------------
+    // analysis
+    // -----------------------------------------------------------------------
+
+    enum class Phase { Advance, Baseline, Early, Late };
+
+    Phase phase = Phase::Advance;
+    size_t cur = 0;
+    std::vector<int> checkpointTicks;
+    std::vector<bool> heldAfter;   // anything held after input k
+    Ref<CheckpointObject> checkpoint;
+    int checkpointTick = -1;
+    int shift = 1;
+    int cap = 20;
+    int lookahead = 60;
+    int budgetMs = 50;
+    bool analyzeReleases = true;
+    std::vector<InputEvent> testList;
+    bool wasPractice = false;
+    int savedAttempts = 0;
+    int savedLevelAttempts = 0;
+    int savedLevelJumps = 0;
+    int savedJumps = 0;
+
+    bool isAnalyzable(size_t i) const {
+        return run[i].down || analyzeReleases;
+    }
+
+    size_t nextAnalyzable(size_t from) const {
+        size_t i = from;
+        while (i < run.size() && !isAnalyzable(i)) ++i;
+        return i;
+    }
+
+    bool heldAtTick(int tick) const {
+        size_t idx = firstIndexAtOrAfter(run, tick);
+        if (idx == 0) return false;
+        return heldAfter[idx - 1];
+    }
+
+    std::vector<std::pair<int, bool>> heldPairsAt(int tick) const {
+        std::map<std::pair<int, bool>, bool> state;
+        for (auto const& e : run) {
+            if (e.tick >= tick) break;
+            state[{e.button, e.flag}] = e.down;
+        }
+        std::vector<std::pair<int, bool>> out;
+        for (auto const& kv : state) {
+            if (kv.second) out.push_back(kv.first);
+        }
+        return out;
+    }
+
+    void computeCheckpoints(int startTick) {
+        // which buttons are held after each input
+        heldAfter.assign(run.size(), false);
+        std::map<std::pair<int, bool>, bool> state;
+        int heldCount = 0;
+        for (size_t k = 0; k < run.size(); ++k) {
+            auto key = std::make_pair(run[k].button, run[k].flag);
+            bool was = state[key];
+            if (run[k].down && !was) heldCount++;
+            if (!run[k].down && was) heldCount--;
+            state[key] = run[k].down;
+            heldAfter[k] = heldCount > 0;
+        }
+
+        // checkpoint for each input: a bit before its earliest possible shift,
+        // preferably at a moment where nothing is held
+        checkpointTicks.assign(run.size(), startTick);
+        for (size_t i = 0; i < run.size(); ++i) {
+            int base = std::max(startTick, run[i].tick - cap - 2);
+            int chosen = base;
+            for (int c = base; c >= startTick && c >= base - 240; --c) {
+                if (!heldAtTick(c)) {
+                    chosen = c;
+                    break;
+                }
+            }
+            checkpointTicks[i] = chosen;
+        }
+        // must never go backwards (we only keep one checkpoint at a time)
+        for (size_t i = run.size(); i-- > 1;) {
+            checkpointTicks[i - 1] = std::min(checkpointTicks[i - 1], checkpointTicks[i]);
+        }
+    }
+
+    void startAnalysis(PlayLayer* pl) {
+        pendingAnalyze = false;
+        if (run.empty()) return;
+
+        auto cfg = readConfig();
+        cap = std::max(1, cfg.maxRange);
+        lookahead = std::max(1, cfg.lookahead);
+        budgetMs = std::max(5, cfg.budgetMs);
+        analyzeReleases = cfg.analyzeReleases;
+
+        for (auto& e : run) {
+            e.status = 0;
+            e.early = 0;
+            e.late = 0;
+            e.earlyCapped = false;
+            e.lateCapped = false;
+        }
+        resultsVersion++;
+
+        progressDone = 0;
+        progressTotal = 0;
+        for (size_t i = 0; i < run.size(); ++i) {
+            if (isAnalyzable(i)) progressTotal++;
+        }
+
+        analyzing = true;
+        recording = false;
+        wasPractice = pl->m_isPracticeMode;
+        savedAttempts = pl->m_attempts;
+        savedJumps = pl->m_jumps;
+        savedLevelAttempts = pl->m_level ? pl->m_level->m_attempts.value() : 0;
+        savedLevelJumps = pl->m_level ? pl->m_level->m_jumps.value() : 0;
+
+        injectList = nullptr;
+        pendingHolds.clear();
+        checkpoint = static_cast<CheckpointObject*>(nullptr);
+        checkpointTick = -1;
+
+        if (!wasPractice) pl->togglePracticeMode(true);
+        pl->removeAllCheckpoints();
+        lastTick = -1;
+        pl->resetLevel();
+
+        int t0 = currentTick(pl);
+        computeCheckpoints(t0);
+
+        cur = nextAnalyzable(0);
+        if (cur >= run.size()) {
+            finish(pl, "Nothing to analyze.");
+            return;
+        }
+        injectList = &run;
+        injectIdx = firstIndexAtOrAfter(run, t0);
+        phase = Phase::Advance;
+    }
+
+    // advance the game by exactly one tick
+    bool stepTick(PlayLayer* pl) {
+        int t0 = currentTick(pl);
+        for (int i = 0; i < 4; ++i) {
+            inSim = true;
+            pl->update(1.f / 240.f);
+            inSim = false;
+            if (simDied || currentTick(pl) > t0) return true;
+        }
+        return false;
+    }
+
+    void takeCheckpoint(PlayLayer* pl) {
+        pl->removeAllCheckpoints();
+        checkpoint = pl->createCheckpoint();
+        if (checkpoint) pl->storeCheckpoint(checkpoint);
+        checkpointTick = currentTick(pl);
+    }
+
+    int restoreCheckpoint(PlayLayer* pl) {
+        pl->removeAllCheckpoints();
+        if (checkpoint) pl->storeCheckpoint(checkpoint);
+        lastTick = -1;
+        pl->resetLevel();
+        int t = currentTick(pl);
+        pendingHolds = heldPairsAt(t);
+        return t;
+    }
+
+    // 0 = survived, 1 = died, -1 = simulation error
+    int runSim(PlayLayer* pl, std::vector<InputEvent> const& list, int horizon) {
+        int t = restoreCheckpoint(pl);
+        injectList = &list;
+        injectIdx = firstIndexAtOrAfter(list, t);
+        simDied = false;
+        simEnd = false;
+        while (currentTick(pl) <= horizon) {
+            if (!stepTick(pl)) return -1;
+            if (simDied) return 1;
+            if (simEnd || pl->m_levelEndAnimationStarted) return 0;
+        }
+        return 0;
+    }
+
+    // Build testList with run[cur] moved by delta ticks. False if not possible.
+    bool buildShift(int delta) {
+        auto const& e = run[cur];
+        int newTick = e.tick + delta;
+        if (newTick < checkpointTick) return false;
+
+        constexpr int none = std::numeric_limits<int>::max();
+        testList = run;
+
+        if (e.down) {
+            // previous release of the same button
+            int prevRelease = std::numeric_limits<int>::min();
+            for (size_t k = cur; k-- > 0;) {
+                if (sameKey(run[k], e)) {
+                    prevRelease = run[k].tick;
+                    break;
+                }
+            }
+            if (newTick <= prevRelease) return false;
+
+            // matching release moves with the press
+            size_t release = run.size();
+            for (size_t k = cur + 1; k < run.size(); ++k) {
+                if (sameKey(run[k], e)) {
+                    if (!run[k].down) release = k;
+                    break;
+                }
+            }
+            if (release < run.size()) {
+                int nextPress = none;
+                for (size_t k = release + 1; k < run.size(); ++k) {
+                    if (sameKey(run[k], e)) {
+                        nextPress = run[k].tick;
+                        break;
+                    }
+                }
+                int newRelease = run[release].tick + delta;
+                if (nextPress != none && newRelease >= nextPress) return false;
+                testList[release].tick = newRelease;
+            }
+        } else {
+            int press = std::numeric_limits<int>::min();
+            for (size_t k = cur; k-- > 0;) {
+                if (sameKey(run[k], e)) {
+                    press = run[k].tick;
+                    break;
+                }
+            }
+            int nextPress = none;
+            for (size_t k = cur + 1; k < run.size(); ++k) {
+                if (sameKey(run[k], e)) {
+                    nextPress = run[k].tick;
+                    break;
+                }
+            }
+            if (newTick <= press) return false;
+            if (nextPress != none && newTick >= nextPress) return false;
+        }
+
+        testList[cur].tick = newTick;
+        std::stable_sort(
+            testList.begin(), testList.end(),
+            [](InputEvent const& a, InputEvent const& b) { return a.tick < b.tick; }
+        );
+        return true;
+    }
+
+    int horizonFor(int delta) const {
+        int t = run[cur].tick;
+        return std::max(t, t + delta) + lookahead;
+    }
+
+    void nextInput(PlayLayer* pl) {
+        progressDone++;
+        size_t next = nextAnalyzable(cur + 1);
+        if (next >= run.size()) {
+            finish(pl, "");
+            return;
+        }
+        cur = next;
+        if (checkpointTicks[cur] != checkpointTick) {
+            int t = restoreCheckpoint(pl);
+            injectList = &run;
+            injectIdx = firstIndexAtOrAfter(run, t);
+            phase = Phase::Advance;
+        } else {
+            phase = Phase::Baseline;
+        }
+    }
+
+    void markRestUnknown(size_t from) {
+        for (size_t i = from; i < run.size(); ++i) {
+            if (isAnalyzable(i) && run[i].status == 0) run[i].status = 2;
+        }
+    }
+
+    void workUnit(PlayLayer* pl) {
+        switch (phase) {
+            case Phase::Advance: {
+                if (currentTick(pl) >= checkpointTicks[cur]) {
+                    takeCheckpoint(pl);
+                    if (!checkpoint) {
+                        finish(pl, "Couldn't create a practice checkpoint.");
+                        return;
+                    }
+                    phase = Phase::Baseline;
+                    return;
+                }
+                simDied = false;
+                simEnd = false;
+                if (!stepTick(pl)) {
+                    finish(pl, "The game stopped advancing during the replay.");
+                    return;
+                }
+                if (simDied) {
+                    markRestUnknown(cur);
+                    char buf[128];
+                    std::snprintf(buf, sizeof(buf), "The replay died at tick %d (desync).", currentTick(pl));
+                    finish(pl, buf);
+                    return;
+                }
+                if (simEnd || pl->m_levelEndAnimationStarted) {
+                    markRestUnknown(cur);
+                    finish(pl, "Reached the end before every input was analyzed.");
+                    return;
+                }
+                return;
+            }
+            case Phase::Baseline: {
+                int r = runSim(pl, run, horizonFor(0));
+                if (r < 0) {
+                    finish(pl, "The game stopped advancing during a test.");
+                    return;
+                }
+                if (r == 1) {
+                    // the unmodified run doesn't survive from this checkpoint
+                    run[cur].status = 2;
+                    nextInput(pl);
+                    return;
+                }
+                phase = Phase::Early;
+                shift = 1;
+                return;
+            }
+            case Phase::Early: {
+                if (shift > cap) {
+                    run[cur].earlyCapped = true;
+                    phase = Phase::Late;
+                    shift = 1;
+                    return;
+                }
+                if (!buildShift(-shift)) {
+                    phase = Phase::Late;
+                    shift = 1;
+                    return;
+                }
+                int r = runSim(pl, testList, horizonFor(-shift));
+                if (r < 0) {
+                    finish(pl, "The game stopped advancing during a test.");
+                    return;
+                }
+                if (r == 0) {
+                    run[cur].early = shift;
+                    shift++;
+                } else {
+                    phase = Phase::Late;
+                    shift = 1;
+                }
+                return;
+            }
+            case Phase::Late: {
+                int limit = cap - run[cur].early;
+                bool done = false;
+                if (shift > limit) {
+                    run[cur].lateCapped = true;
+                    done = true;
+                } else if (!buildShift(shift)) {
+                    done = true;
+                } else {
+                    int r = runSim(pl, testList, horizonFor(shift));
+                    if (r < 0) {
+                        finish(pl, "The game stopped advancing during a test.");
+                        return;
+                    }
+                    if (r == 0) {
+                        run[cur].late = shift;
+                        shift++;
+                    } else {
+                        done = true;
+                    }
+                }
+                if (done) {
+                    run[cur].status = 1;
+                    nextInput(pl);
+                }
+                return;
+            }
+        }
+    }
+
+    void analysisFrame(PlayLayer* pl) {
+        if (pl->m_isPaused) {
+            finish(pl, "Analysis cancelled.");
+            return;
+        }
+        auto start = std::chrono::steady_clock::now();
+        while (analyzing) {
+            workUnit(pl);
+            auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - start
+            ).count();
+            if (elapsed >= budgetMs) break;
+        }
+    }
+
+    void finish(PlayLayer* pl, std::string const& reason) {
+        analyzing = false;
+        injectList = nullptr;
+        pendingHolds.clear();
+        inSim = false;
+        simDied = false;
+        simEnd = false;
+
+        pl->removeAllCheckpoints();
+        checkpoint = static_cast<CheckpointObject*>(nullptr);
+        checkpointTick = -1;
+        if (!wasPractice) pl->togglePracticeMode(false);
+        lastTick = -1;
+        pl->resetLevel();
+
+        // don't leave thousands of fake attempts/jumps in the stats
+        pl->m_attempts = savedAttempts;
+        pl->m_jumps = savedJumps;
+        if (pl->m_level) {
+            pl->m_level->m_attempts = savedLevelAttempts;
+            pl->m_level->m_jumps = savedLevelJumps;
+        }
+
+        if (replaying) startReplayFrom(currentTick(pl));
+
+        resultsVersion++;
+        save();
+
+        int ok = 0, unknown = 0, tight = 0;
+        auto cfg = readConfig();
+        for (auto const& e : run) {
+            if (e.status == 1) {
+                ok++;
+                if (!e.capped() && e.window() <= cfg.maxRange) tight++;
+            }
+            if (e.status == 2) unknown++;
+        }
+        std::string msg = reason.empty() ? std::string("Analysis done.") : reason;
+        msg += "\nAnalyzed: " + std::to_string(ok) + "  |  within range: " + std::to_string(tight) +
+               "  |  unknown: " + std::to_string(unknown);
+        // pause so the level doesn't start playing behind the popup
+        if (!pl->m_isPaused) pl->pauseGame(false);
+        FLAlertLayer::create("Frame Windows", msg.c_str(), "OK")->show();
+    }
+
+    void abandon() {
+        // PlayLayer is going away
+        analyzing = false;
+        pendingAnalyze = false;
+        injectList = nullptr;
+        pendingHolds.clear();
+        inSim = false;
+        checkpoint = static_cast<CheckpointObject*>(nullptr);
+        recording = false;
+        replaying = false;
+    }
+};
+
+// ---------------------------------------------------------------------------
+// circles in the level
+// ---------------------------------------------------------------------------
+
+class WindowOverlay : public CCNode {
+protected:
+    CCDrawNode* m_draw = nullptr;
+    CCNode* m_labels = nullptr;
+
+    bool init() override {
+        if (!CCNode::init()) return false;
+        this->setID("frame-window-overlay"_spr);
+        m_draw = CCDrawNode::create();
+        this->addChild(m_draw);
+        m_labels = CCNode::create();
+        this->addChild(m_labels);
+        return true;
+    }
+
+public:
+    static WindowOverlay* create() {
+        auto ret = new WindowOverlay();
+        if (ret->init()) {
+            ret->autorelease();
+            return ret;
+        }
+        delete ret;
+        return nullptr;
+    }
+
+    void rebuild(Config const& cfg, std::vector<InputEvent> const& run) {
+        m_draw->clear();
+        m_labels->removeAllChildrenWithCleanup(true);
+        if (!cfg.showCircles) return;
+
+        for (auto const& e : run) {
+            if (e.down && !cfg.showPresses) continue;
+            if (!e.down && !cfg.showReleases) continue;
+
+            std::string text;
+            ccColor3B color;
+            if (e.status == 1) {
+                int w = e.window();
+                if (e.capped() || w > cfg.maxRange || w < cfg.minRange) continue;
+                text = std::to_string(w);
+                color = windowColor(w, cfg.maxRange);
+            } else if (e.status == 2) {
+                if (!cfg.showUnknown) continue;
+                text = "?";
+                color = ccColor3B{150, 150, 150};
+            } else {
+                continue;
+            }
+
+            CCPoint pos = CCPoint(e.x, e.y);
+            float fillAlpha = e.down ? 0.45f : 0.f;  // releases are hollow rings
+            m_draw->drawCircle(
+                pos, cfg.circleSize, toColor4F(color, fillAlpha),
+                1.5f, toColor4F(color, 1.f), 32
+            );
+
+            auto label = CCLabelBMFont::create(text.c_str(), "bigFont.fnt");
+            label->setScale(cfg.circleLabelScale);
+            label->setColor(color);
+            float offset = cfg.circleSize + 6.f;
+            label->setPosition(CCPoint(e.x, e.down ? e.y + offset : e.y - offset));
+            m_labels->addChild(label);
+        }
+    }
+};
+
+// ---------------------------------------------------------------------------
+// on-screen counter
+// ---------------------------------------------------------------------------
 
 class FrameCounterNode : public CCNode {
 protected:
     CCLabelBMFont* m_label = nullptr;
+    CCLabelBMFont* m_sideLabel = nullptr;
+    WindowOverlay* m_overlay = nullptr;
     Config m_config;
     std::string m_fontFile;
     std::string m_lastText;
+    std::string m_overlaySig;
+    int m_overlayVersion = -1;
     float m_settingsTimer = 0.f;
     unsigned long long m_renderFrames = 0;
-    std::optional<unsigned int> m_lastDeathTick;
+    std::optional<int> m_lastDeathTick;
     bool m_diedThisAttempt = false;
 
     bool init() override {
@@ -80,6 +923,9 @@ protected:
         m_fontFile = fontFile(m_config.font);
         m_label = CCLabelBMFont::create("", m_fontFile.c_str());
         this->addChild(m_label);
+
+        m_sideLabel = CCLabelBMFont::create("", "bigFont.fnt");
+        this->addChild(m_sideLabel);
 
         this->applyConfig();
         this->scheduleUpdate();
@@ -120,8 +966,53 @@ protected:
         m_label->setOpacity(m_config.opacity);
         m_label->setColor(m_config.color);
 
-        // force the text to be rebuilt with the new settings
+        bool sideRight = m_config.sidePosition != "Left";
+        m_sideLabel->setAnchorPoint(CCPoint(sideRight ? 1.f : 0.f, 0.5f));
+        m_sideLabel->setPosition(CCPoint(sideRight ? win.width - 8.f : 8.f, win.height / 2.f));
+        m_sideLabel->setScale(m_config.sideScale);
+
         m_lastText.clear();
+    }
+
+    void refreshOverlay() {
+        if (!m_overlay) return;
+        auto& fw = FW::get();
+        std::string sig = m_config.overlaySignature();
+        if (sig != m_overlaySig || fw.resultsVersion != m_overlayVersion) {
+            m_overlaySig = sig;
+            m_overlayVersion = fw.resultsVersion;
+            m_overlay->rebuild(m_config, fw.run);
+        }
+    }
+
+    void updateSideCounter(PlayLayer* pl) {
+        auto& fw = FW::get();
+        if (!m_config.showSide || fw.analyzing || fw.run.empty()) {
+            m_sideLabel->setVisible(false);
+            return;
+        }
+        int tick = currentTick(pl);
+        size_t end = firstIndexAtOrAfter(fw.run, tick + 1);
+        InputEvent const* last = nullptr;
+        for (size_t k = end; k-- > 0;) {
+            auto const& e = fw.run[k];
+            if (e.status != 1) continue;
+            if (e.down && !m_config.showPresses) continue;
+            if (!e.down && !m_config.showReleases) continue;
+            int w = e.window();
+            if (e.capped() || w > m_config.maxRange || w < m_config.minRange) continue;
+            last = &e;
+            break;
+        }
+        if (!last) {
+            m_sideLabel->setVisible(false);
+            return;
+        }
+        int w = last->window();
+        std::string text = std::to_string(w) + (w == 1 ? " frame" : " frames");
+        m_sideLabel->setString(text.c_str());
+        m_sideLabel->setColor(windowColor(w, m_config.maxRange));
+        m_sideLabel->setVisible(true);
     }
 
 public:
@@ -135,15 +1026,19 @@ public:
         return nullptr;
     }
 
-    // Called after PlayLayer::resetLevel (new attempt or practice respawn)
+    void setOverlay(WindowOverlay* overlay) {
+        m_overlay = overlay;
+        m_overlayVersion = -1;
+        this->refreshOverlay();
+    }
+
     void onReset() {
         m_renderFrames = 0;
         m_diedThisAttempt = false;
     }
 
-    // Called when a player actually dies
-    void onDeath(unsigned int tick) {
-        if (m_diedThisAttempt) return; // dual mode can call this twice
+    void onDeath(int tick) {
+        if (m_diedThisAttempt) return;
         m_diedThisAttempt = true;
         m_lastDeathTick = tick;
     }
@@ -151,27 +1046,49 @@ public:
     void update(float dt) override {
         auto pl = PlayLayer::get();
         if (!pl) return;
+        auto& fw = FW::get();
 
-        // Re-read settings twice a second so changes from the
-        // pause-menu mod settings show up without restarting the level.
         m_settingsTimer += dt;
         if (m_settingsTimer >= 0.5f) {
             m_settingsTimer = 0.f;
             m_config = readConfig();
             this->applyConfig();
         }
+        this->refreshOverlay();
 
-        bool anyLine = m_config.showTicks || m_config.showFrames ||
-                       m_config.showTime || m_config.showDeath;
-        bool visible = m_config.enabled && anyLine &&
-                       (!m_config.practiceOnly || pl->m_isPracticeMode);
-        this->setVisible(visible);
+        if (fw.analyzing) {
+            this->setVisible(true);
+            m_label->setVisible(true);
+            m_sideLabel->setVisible(false);
+            char buf[160];
+            size_t total = std::max<size_t>(1, fw.progressTotal);
+            std::snprintf(
+                buf, sizeof(buf), "Analyzing frame windows...\n%zu / %zu  (%d%%)\nPress Esc to cancel",
+                fw.progressDone, fw.progressTotal,
+                static_cast<int>(100.0 * static_cast<double>(fw.progressDone) / static_cast<double>(total))
+            );
+            std::string text = buf;
+            if (text != m_lastText) {
+                m_label->setString(text.c_str());
+                m_lastText = text;
+            }
+            return;
+        }
+
+        this->setVisible(true);
+        this->updateSideCounter(pl);
 
         bool playerAlive = pl->m_player1 && !pl->m_player1->m_isDead;
         if (!pl->m_isPaused && playerAlive && !pl->m_hasCompletedLevel) {
             ++m_renderFrames;
         }
 
+        bool anyLine = m_config.showTicks || m_config.showFrames ||
+                       m_config.showTime || m_config.showDeath ||
+                       fw.recording || fw.replaying;
+        bool visible = m_config.enabled && anyLine &&
+                       (!m_config.practiceOnly || pl->m_isPracticeMode);
+        m_label->setVisible(visible);
         if (!visible) return;
 
         std::string text;
@@ -180,9 +1097,12 @@ public:
             text += line;
         };
 
+        if (fw.recording) addLine("REC");
+        if (fw.replaying) addLine("REPLAY");
+
         char buf[64];
         if (m_config.showTicks) {
-            std::snprintf(buf, sizeof(buf), "Tick: %u", pl->m_gameState.m_currentProgress);
+            std::snprintf(buf, sizeof(buf), "Tick: %d", currentTick(pl));
             addLine(buf);
         }
         if (m_config.showFrames) {
@@ -195,7 +1115,7 @@ public:
         }
         if (m_config.showDeath) {
             if (m_lastDeathTick) {
-                std::snprintf(buf, sizeof(buf), "Died: %u", *m_lastDeathTick);
+                std::snprintf(buf, sizeof(buf), "Died: %d", *m_lastDeathTick);
             } else {
                 std::snprintf(buf, sizeof(buf), "Died: -");
             }
@@ -209,37 +1129,254 @@ public:
     }
 };
 
-class $modify(FrameCounterPlayLayer, PlayLayer) {
+// ---------------------------------------------------------------------------
+// hooks
+// ---------------------------------------------------------------------------
+
+static bool isCurrentPlayLayer(GJBaseGameLayer* layer) {
+    auto pl = PlayLayer::get();
+    return pl && static_cast<GJBaseGameLayer*>(pl) == layer;
+}
+
+class $modify(FWBaseLayer, GJBaseGameLayer) {
+    void update(float dt) {
+        auto& fw = FW::get();
+        if (fw.analyzing && !fw.inSim && isCurrentPlayLayer(this)) {
+            return; // the analysis drives the game itself
+        }
+        GJBaseGameLayer::update(dt);
+    }
+
+    void processCommands(float dt, bool isHalfTick, bool isLastTick) {
+        if (isCurrentPlayLayer(this)) {
+            auto pl = PlayLayer::get();
+            auto& fw = FW::get();
+            int tick = currentTick(pl);
+            if (tick != fw.lastTick) {
+                fw.lastTick = tick;
+                fw.onNewTick(pl, tick);
+            }
+        }
+        GJBaseGameLayer::processCommands(dt, isHalfTick, isLastTick);
+    }
+
+    void handleButton(bool down, int button, bool isPlayer1) {
+        if (isCurrentPlayLayer(this)) {
+            auto& fw = FW::get();
+            if (!fw.injecting) {
+                // ignore your real input while a replay or analysis is running
+                if (fw.analyzing || fw.replaying) return;
+                if (fw.recording) fw.recordInput(PlayLayer::get(), down, button, isPlayer1);
+            }
+        }
+        GJBaseGameLayer::handleButton(down, button, isPlayer1);
+    }
+};
+
+class $modify(FWPlayLayer, PlayLayer) {
     struct Fields {
         FrameCounterNode* counter = nullptr;
+        WindowOverlay* overlay = nullptr;
     };
 
     bool init(GJGameLevel* level, bool useReplay, bool dontCreateObjects) {
+        auto& fw = FW::get();
+        fw.abandon();
+        fw.live.clear();
+        fw.levelKey = FW::makeLevelKey(level);
+        fw.load();
+
         if (!PlayLayer::init(level, useReplay, dontCreateObjects)) return false;
 
         if (auto node = FrameCounterNode::create()) {
-            // high z-order so it draws above the level and the progress bar
             this->addChild(node, 1000);
             m_fields->counter = node;
+        }
+        if (m_objectLayer) {
+            if (auto overlay = WindowOverlay::create()) {
+                m_objectLayer->addChild(overlay, 9999);
+                m_fields->overlay = overlay;
+                if (m_fields->counter) m_fields->counter->setOverlay(overlay);
+            }
         }
         return true;
     }
 
     void resetLevel() {
         PlayLayer::resetLevel();
+        auto& fw = FW::get();
+        fw.lastTick = -1;
+        if (fw.analyzing) return; // the analysis handles its own state
+
+        int tick = currentTick(this);
+        if (fw.recording) {
+            // restarting (or respawning at a practice checkpoint) drops the
+            // inputs that came after this point
+            std::erase_if(fw.live, [tick](InputEvent const& e) { return e.tick >= tick; });
+        }
+        if (fw.replaying) fw.startReplayFrom(tick);
         if (m_fields->counter) m_fields->counter->onReset();
     }
 
     void destroyPlayer(PlayerObject* player, GameObject* object) {
+        auto& fw = FW::get();
+        if (fw.analyzing && object != m_anticheatSpike) {
+            fw.simDied = true; // note the death, but don't actually die
+            return;
+        }
+
         PlayLayer::destroyPlayer(player, object);
 
-        // GD calls destroyPlayer with an invisible "anticheat spike" at the
-        // start of every attempt; that isn't a real death.
         if (object == m_anticheatSpike) return;
-
-        // Only count it if the player really died (noclip etc. can prevent it).
         if (player && player->m_isDead && m_fields->counter) {
-            m_fields->counter->onDeath(m_gameState.m_currentProgress);
+            m_fields->counter->onDeath(currentTick(this));
         }
+    }
+
+    void levelComplete() {
+        auto& fw = FW::get();
+        if (fw.analyzing) {
+            fw.simEnd = true;
+            return;
+        }
+        if (fw.recording && !fw.live.empty()) {
+            fw.run = fw.live;
+            fw.recording = false;
+            fw.resultsVersion++;
+            fw.save();
+            std::string msg = "Run recorded (" + std::to_string(fw.run.size()) +
+                              " inputs). Open the pause menu and press Analyze.";
+            Notification::create(msg, NotificationIcon::Success)->show();
+        }
+        PlayLayer::levelComplete();
+    }
+
+    void playEndAnimationToPos(CCPoint position) {
+        auto& fw = FW::get();
+        if (fw.analyzing) {
+            fw.simEnd = true;
+            return;
+        }
+        PlayLayer::playEndAnimationToPos(position);
+    }
+
+    void startMusic() {
+        if (FW::get().analyzing) return;
+        PlayLayer::startMusic();
+    }
+
+    void onQuit() {
+        FW::get().abandon();
+        PlayLayer::onQuit();
+    }
+};
+
+class $modify(FWScheduler, CCScheduler) {
+    void update(float dt) {
+        CCScheduler::update(dt);
+
+        auto& fw = FW::get();
+        if (!fw.analyzing && !fw.pendingAnalyze) return;
+
+        auto pl = PlayLayer::get();
+        if (!pl) {
+            fw.abandon();
+            return;
+        }
+        if (fw.pendingAnalyze) {
+            if (!pl->m_isPaused) fw.startAnalysis(pl);
+            return;
+        }
+        fw.analysisFrame(pl);
+    }
+};
+
+class $modify(FWStats, GameStatsManager) {
+    void incrementStat(char const* key, int amount) {
+        if (FW::get().analyzing) return;
+        GameStatsManager::incrementStat(key, amount);
+    }
+};
+
+class $modify(FWPauseLayer, PauseLayer) {
+    void customSetup() {
+        PauseLayer::customSetup();
+
+        auto& fw = FW::get();
+        auto win = CCDirector::get()->getWinSize();
+
+        auto menu = CCMenu::create();
+        menu->setID("frame-window-menu"_spr);
+        menu->setPosition(CCPoint(0.f, 0.f));
+        this->addChild(menu, 100);
+
+        auto addButton = [&](char const* text, SEL_MenuHandler callback, float y) {
+            auto sprite = ButtonSprite::create(text, "bigFont.fnt", "GJ_button_04.png", 0.6f);
+            sprite->setScale(0.55f);
+            auto item = CCMenuItemSpriteExtra::create(sprite, this, callback);
+            item->setPosition(CCPoint(60.f, y));
+            menu->addChild(item);
+        };
+
+        float y = win.height / 2.f + 45.f;
+        addButton(fw.recording ? "Rec: ON" : "Rec: OFF", menu_selector(FWPauseLayer::onFWRecord), y);
+        addButton(fw.replaying ? "Replay: ON" : "Replay: OFF", menu_selector(FWPauseLayer::onFWReplay), y - 30.f);
+        addButton("Analyze", menu_selector(FWPauseLayer::onFWAnalyze), y - 60.f);
+        addButton("Clear Run", menu_selector(FWPauseLayer::onFWClear), y - 90.f);
+    }
+
+    void setButtonText(CCObject* sender, char const* text) {
+        if (auto item = static_cast<CCMenuItemSpriteExtra*>(sender)) {
+            if (auto sprite = static_cast<ButtonSprite*>(item->getNormalImage())) {
+                sprite->setString(text);
+            }
+        }
+    }
+
+    void onFWRecord(CCObject* sender) {
+        auto& fw = FW::get();
+        fw.recording = !fw.recording;
+        if (fw.recording) {
+            fw.replaying = false;
+            fw.injectList = nullptr;
+            fw.live.clear();
+            this->onRestartFull(nullptr);
+            return;
+        }
+        this->setButtonText(sender, "Rec: OFF");
+    }
+
+    void onFWReplay(CCObject* sender) {
+        auto& fw = FW::get();
+        if (!fw.replaying && fw.run.empty()) {
+            FLAlertLayer::create("Frame Windows", "No run recorded for this level yet. Turn on <cg>Rec</c> and beat the level first.", "OK")->show();
+            return;
+        }
+        fw.replaying = !fw.replaying;
+        if (fw.replaying) {
+            fw.recording = false;
+            this->onRestartFull(nullptr);
+            return;
+        }
+        fw.injectList = nullptr;
+        this->setButtonText(sender, "Replay: OFF");
+    }
+
+    void onFWAnalyze(CCObject*) {
+        auto& fw = FW::get();
+        if (fw.run.empty()) {
+            FLAlertLayer::create("Frame Windows", "No run recorded for this level yet. Turn on <cg>Rec</c> and beat the level first.", "OK")->show();
+            return;
+        }
+        fw.pendingAnalyze = true;
+        this->onResume(nullptr);
+    }
+
+    void onFWClear(CCObject*) {
+        auto& fw = FW::get();
+        fw.replaying = false;
+        fw.injectList = nullptr;
+        fw.clearRun();
+        Notification::create("Recorded run cleared", NotificationIcon::Info)->show();
     }
 };
