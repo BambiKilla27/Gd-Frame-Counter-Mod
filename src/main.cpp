@@ -109,7 +109,7 @@ struct Config {
     int minRange = 1;
     int maxRange = 20;
     int maxSurvive = 240;
-    int grace = 15;
+    int grace = 0;
     bool analyzeReleases = true;
     int budgetMs = 50;
 
@@ -192,7 +192,7 @@ static Config readConfig() {
     c.maxRange        = static_cast<int>(settingOr<int64_t>("fw-max", int64_t(20)));
     if (c.maxRange < c.minRange) std::swap(c.minRange, c.maxRange);
     c.maxSurvive      = static_cast<int>(settingOr<int64_t>("fw-max-survive", int64_t(240)));
-    c.grace           = static_cast<int>(settingOr<int64_t>("fw-grace", int64_t(15)));
+    c.grace           = static_cast<int>(settingOr<int64_t>("fw-after-next", int64_t(0)));
     c.analyzeReleases = settingOr<bool>("fw-analyze-releases", true);
     c.budgetMs        = static_cast<int>(settingOr<int64_t>("fw-speed", int64_t(50)));
 
@@ -515,7 +515,7 @@ public:
     int shift = 1;
     int cap = 20;
     int maxSurvive = 240;
-    int grace = 15;
+    int grace = 0;
     int budgetMs = 50;
     bool analyzeReleases = true;
     std::vector<InputEvent> testList;
