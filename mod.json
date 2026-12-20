@@ -5,7 +5,7 @@
 	},
 	"id": "local.frame-counter",
 	"name": "Frame Counter & Windows",
-	"version": "v2.1.0",
+	"version": "v2.2.0",
 	"developer": "You",
 	"description": "Frame counter plus frame-window analysis: record a run, analyze it, and replay it with circles showing how many frames each click had.",
 	"settings": {
@@ -156,7 +156,7 @@
 			"type": "bool",
 			"default": true,
 			"name": "Analyze Releases",
-			"description": "Also find frame windows for releases (wave/ship/holds). Roughly doubles analysis time."
+			"description": "Also find frame windows for releases in ship, wave, robot and swing."
 		},
 		"fw-speed": {
 			"type": "int",
@@ -165,6 +165,16 @@
 			"max": 500,
 			"name": "Analysis Speed",
 			"description": "Milliseconds of simulation per frame while analyzing. Higher is faster but the game looks frozen."
+		},
+		"fw-display-title": {
+			"type": "title",
+			"name": "When to Show"
+		},
+		"fw-replay-only": {
+			"type": "bool",
+			"default": true,
+			"name": "Only Show in Replay",
+			"description": "Circles, the timing counter and dings only appear while Replay is on."
 		},
 		"fw-circles-title": {
 			"type": "title",
@@ -204,7 +214,7 @@
 			"type": "bool",
 			"default": true,
 			"name": "Show Releases",
-			"description": "Releases are drawn as hollow rings."
+			"description": "Releases are drawn as hollow rings. Only releases in ship, wave, robot and swing count, since releasing doesn't matter in the other modes."
 		},
 		"fw-show-unknown": {
 			"type": "bool",
