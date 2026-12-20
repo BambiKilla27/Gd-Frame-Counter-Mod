@@ -105,29 +105,52 @@ struct Config {
     GLubyte opacity = 180;
     ccColor3B color = {255, 255, 255};
 
-    // frame windows
+    // frame window analysis
     int minRange = 1;
     int maxRange = 20;
-    int lookahead = 60;
+    int maxSurvive = 240;
+    int grace = 15;
     bool analyzeReleases = true;
     int budgetMs = 50;
+
+    // circles
     bool showCircles = true;
+    bool circlesAlways = false;
+    bool labelsBeside = true;
     bool showPresses = true;
     bool showReleases = true;
     bool showUnknown = true;
-    bool showCapped = true;
+    bool showCapped = false;
     float circleSize = 7.f;
     float circleLabelScale = 0.35f;
-    bool showSide = true;
-    std::string sidePosition = "Right";
-    float sideScale = 0.8f;
+
+    // tally counter / last timing / ding
+    bool showCounter = true;
+    std::string buckets = "1,2,3,4,5,6,8,10,12,15,20";
+    bool counterRight = false;
+    float counterScale = 0.45f;
+    bool showTotal = true;
+    bool showLast = false;
+    float lastScale = 0.8f;
+    bool ding = true;
+    float dingVolume = 0.6f;
 
     std::string overlaySignature() const {
         char buf[256];
         std::snprintf(
-            buf, sizeof(buf), "%d|%d|%d|%d|%d|%d|%d|%.3f|%.3f",
-            minRange, maxRange, showCircles, showPresses, showReleases, showUnknown, showCapped,
-            circleSize, circleLabelScale
+            buf, sizeof(buf), "%d|%d|%d|%d|%d|%d|%d|%d|%d|%.3f|%.3f",
+            minRange, maxRange, showCircles, circlesAlways, labelsBeside, showPresses,
+            showReleases, showUnknown, showCapped, circleSize, circleLabelScale
+        );
+        return buf;
+    }
+
+    std::string counterSignature() const {
+        char buf[256];
+        std::snprintf(
+            buf, sizeof(buf), "%d|%d|%d|%d|%d|%d|%.3f|%s",
+            minRange, maxRange, showPresses, showReleases, counterRight, showTotal,
+            counterScale, buckets.c_str()
         );
         return buf;
     }
@@ -154,20 +177,67 @@ static Config readConfig() {
     c.minRange        = static_cast<int>(mod->getSettingValue<int64_t>("fw-min"));
     c.maxRange        = static_cast<int>(mod->getSettingValue<int64_t>("fw-max"));
     if (c.maxRange < c.minRange) std::swap(c.minRange, c.maxRange);
-    c.lookahead       = static_cast<int>(mod->getSettingValue<int64_t>("fw-lookahead"));
+    c.maxSurvive      = static_cast<int>(mod->getSettingValue<int64_t>("fw-max-survive"));
+    c.grace           = static_cast<int>(mod->getSettingValue<int64_t>("fw-grace"));
     c.analyzeReleases = mod->getSettingValue<bool>("fw-analyze-releases");
     c.budgetMs        = static_cast<int>(mod->getSettingValue<int64_t>("fw-speed"));
+
     c.showCircles     = mod->getSettingValue<bool>("fw-show-circles");
+    c.circlesAlways   = mod->getSettingValue<std::string>("fw-circles-mode") == "Always";
+    c.labelsBeside    = mod->getSettingValue<std::string>("fw-label-position") != "Above / Below";
     c.showPresses     = mod->getSettingValue<bool>("fw-show-presses");
     c.showReleases    = mod->getSettingValue<bool>("fw-show-releases");
     c.showUnknown     = mod->getSettingValue<bool>("fw-show-unknown");
     c.showCapped      = mod->getSettingValue<bool>("fw-show-capped");
     c.circleSize      = static_cast<float>(mod->getSettingValue<double>("fw-circle-size"));
     c.circleLabelScale = static_cast<float>(mod->getSettingValue<double>("fw-label-scale"));
-    c.showSide        = mod->getSettingValue<bool>("fw-show-side");
-    c.sidePosition    = mod->getSettingValue<std::string>("fw-side-position");
-    c.sideScale       = static_cast<float>(mod->getSettingValue<double>("fw-side-scale"));
+
+    c.showCounter     = mod->getSettingValue<bool>("fw-show-counter");
+    c.buckets         = mod->getSettingValue<std::string>("fw-buckets");
+    c.counterRight    = mod->getSettingValue<std::string>("fw-counter-side") == "Right";
+    c.counterScale    = static_cast<float>(mod->getSettingValue<double>("fw-counter-scale"));
+    c.showTotal       = mod->getSettingValue<bool>("fw-show-total");
+    c.showLast        = mod->getSettingValue<bool>("fw-show-last");
+    c.lastScale       = static_cast<float>(mod->getSettingValue<double>("fw-last-scale"));
+    c.ding            = mod->getSettingValue<bool>("fw-ding");
+    c.dingVolume      = static_cast<float>(mod->getSettingValue<double>("fw-ding-volume"));
     return c;
+}
+
+// "1,2,4,8" -> {1-1, 2-2, 3-4, 5-8}, clipped to [minRange, maxRange]
+static std::vector<std::pair<int, int>> parseBuckets(std::string const& text, int minRange, int maxRange) {
+    std::vector<int> edges;
+    std::string num;
+    auto flush = [&] {
+        if (!num.empty()) {
+            int v = 0;
+            for (char ch : num) v = v * 10 + (ch - '0');
+            if (v > 0 && v < 100000) edges.push_back(v);
+            num.clear();
+        }
+    };
+    for (char ch : text) {
+        if (ch >= '0' && ch <= '9') num += ch;
+        else flush();
+    }
+    flush();
+    std::sort(edges.begin(), edges.end());
+    edges.erase(std::unique(edges.begin(), edges.end()), edges.end());
+
+    std::vector<std::pair<int, int>> out;
+    int prev = 0;
+    for (int edge : edges) {
+        int lo = std::max(prev + 1, minRange);
+        int hi = std::min(edge, maxRange);
+        if (lo <= hi) out.push_back({lo, hi});
+        prev = edge;
+        if (prev >= maxRange) break;
+    }
+    if (prev < maxRange) {
+        int lo = std::max(prev + 1, minRange);
+        if (lo <= maxRange) out.push_back({lo, maxRange});
+    }
+    return out;
 }
 
 static char const* fontFile(std::string const& name) {
@@ -341,6 +411,18 @@ public:
     }
 
     void recordInput(PlayLayer* pl, bool down, int button, bool flag) {
+        if (!down) {
+            // a release with nothing pressed before it (e.g. from clicking the
+            // pause menu) does nothing, so don't record it
+            bool pressed = false;
+            for (size_t k = live.size(); k-- > 0;) {
+                if (live[k].button == button && live[k].flag == flag) {
+                    pressed = live[k].down;
+                    break;
+                }
+            }
+            if (!pressed) return;
+        }
         InputEvent e;
         e.tick = currentTick(pl);
         e.down = down;
@@ -400,7 +482,8 @@ public:
     int checkpointTick = -1;
     int shift = 1;
     int cap = 20;
-    int lookahead = 60;
+    int maxSurvive = 240;
+    int grace = 15;
     int budgetMs = 50;
     bool analyzeReleases = true;
     std::vector<InputEvent> testList;
@@ -475,11 +558,25 @@ public:
 
     void startAnalysis(PlayLayer* pl) {
         pendingAnalyze = false;
+
+        // drop releases that have no press before them (they do nothing)
+        {
+            std::map<std::pair<int, bool>, bool> held;
+            std::vector<InputEvent> cleaned;
+            for (auto const& e : run) {
+                auto key = std::make_pair(e.button, e.flag);
+                if (!e.down && !held[key]) continue;
+                held[key] = e.down;
+                cleaned.push_back(e);
+            }
+            run = std::move(cleaned);
+        }
         if (run.empty()) return;
 
         auto cfg = readConfig();
         cap = std::max(1, cfg.maxRange);
-        lookahead = std::max(1, cfg.lookahead);
+        maxSurvive = std::max(1, cfg.maxSurvive);
+        grace = std::max(0, cfg.grace);
         budgetMs = std::max(5, cfg.budgetMs);
         analyzeReleases = cfg.analyzeReleases;
 
@@ -528,8 +625,8 @@ public:
         statStepLogs = 0;
         analysisStart = std::chrono::steady_clock::now();
         log::info(
-            "[FW] analysis start: {} inputs, {} to analyze, start tick {}, levelTime {:.5f}, cap {}, lookahead {}",
-            run.size(), progressTotal, t0, pl->m_gameState.m_levelTime, cap, lookahead
+            "[FW] analysis start: {} inputs, {} to analyze, start tick {}, levelTime {:.5f}, cap {}, max survive {}, grace {}",
+            run.size(), progressTotal, t0, pl->m_gameState.m_levelTime, cap, maxSurvive, grace
         );
         log::info(
             "[FW] first inputs: {}",
@@ -701,9 +798,20 @@ public:
         return true;
     }
 
+    // How long a moved input has to survive: until shortly after the next
+    // click of the same player (so later fixed inputs don't get blamed), but
+    // never longer than maxSurvive ticks.
     int horizonFor(int delta) const {
-        int t = run[cur].tick;
-        return std::max(t, t + delta) + lookahead;
+        auto const& e = run[cur];
+        int start = std::max(e.tick, e.tick + delta);
+        int end = start + maxSurvive;
+        for (size_t k = cur + 1; k < run.size(); ++k) {
+            if (run[k].down && run[k].flag == e.flag) {
+                end = std::min(end, std::max(start + 4, run[k].tick + grace));
+                break;
+            }
+        }
+        return end;
     }
 
     void nextInput(PlayLayer* pl) {
@@ -927,21 +1035,75 @@ public:
 };
 
 // ---------------------------------------------------------------------------
+// ding
+// ---------------------------------------------------------------------------
+
+class Ding {
+    FMOD::Sound* m_sound = nullptr;
+    bool m_tried = false;
+
+public:
+    static Ding& get() {
+        static Ding instance;
+        return instance;
+    }
+
+    // 1 frame = low ding, maxRange frames = high ding (snapped to semitones)
+    void play(int window, int maxRange, float volume) {
+        auto engine = FMODAudioEngine::sharedEngine();
+        if (!engine || !engine->m_system) return;
+        if (!m_tried) {
+            m_tried = true;
+            auto path = (Mod::get()->getResourcesDir() / "ding.wav").string();
+            if (engine->m_system->createSound(path.c_str(), FMOD_DEFAULT, nullptr, &m_sound) != FMOD_OK) {
+                log::warn("[FW] couldn't load ding sound from {}", path);
+                m_sound = nullptr;
+            }
+        }
+        if (!m_sound) return;
+
+        int m = std::max(2, maxRange);
+        float t = std::clamp(static_cast<float>(window - 1) / static_cast<float>(m - 1), 0.f, 1.f);
+        float semitones = std::round(-12.f + 24.f * t);
+        float pitch = std::pow(2.f, semitones / 12.f);
+
+        FMOD::Channel* channel = nullptr;
+        engine->m_system->playSound(m_sound, nullptr, true, &channel);
+        if (channel) {
+            channel->setPitch(pitch);
+            channel->setVolume(std::clamp(volume, 0.f, 1.f) * engine->m_sfxVolume);
+            channel->setPaused(false);
+        }
+    }
+};
+
+// ---------------------------------------------------------------------------
+// which inputs count, and how they look
+// ---------------------------------------------------------------------------
+
+static bool passesTypeFilter(InputEvent const& e, Config const& cfg) {
+    return e.down ? cfg.showPresses : cfg.showReleases;
+}
+
+// analyzed, within the frame range and not filtered out
+static bool isCountable(InputEvent const& e, Config const& cfg) {
+    if (e.status != 1 || !passesTypeFilter(e, cfg)) return false;
+    int w = e.window();
+    return !e.capped() && w >= cfg.minRange && w <= cfg.maxRange;
+}
+
+// ---------------------------------------------------------------------------
 // circles in the level
 // ---------------------------------------------------------------------------
 
 class WindowOverlay : public CCNode {
 protected:
-    CCDrawNode* m_draw = nullptr;
-    CCNode* m_labels = nullptr;
+    std::vector<CCNode*> m_nodes; // one per recorded input (nullptr = not drawn)
+    bool m_always = false;
 
     bool init() override {
         if (!CCNode::init()) return false;
         this->setID("frame-window-overlay"_spr);
-        m_draw = CCDrawNode::create();
-        this->addChild(m_draw);
-        m_labels = CCNode::create();
-        this->addChild(m_labels);
         return true;
     }
 
@@ -957,13 +1119,14 @@ public:
     }
 
     void rebuild(Config const& cfg, std::vector<InputEvent> const& run) {
-        m_draw->clear();
-        m_labels->removeAllChildrenWithCleanup(true);
+        this->removeAllChildrenWithCleanup(true);
+        m_nodes.assign(run.size(), nullptr);
+        m_always = cfg.circlesAlways;
         if (!cfg.showCircles) return;
 
-        for (auto const& e : run) {
-            if (e.down && !cfg.showPresses) continue;
-            if (!e.down && !cfg.showReleases) continue;
+        for (size_t i = 0; i < run.size(); ++i) {
+            auto const& e = run[i];
+            if (!passesTypeFilter(e, cfg)) continue;
 
             std::string text;
             ccColor3B color;
@@ -986,41 +1149,193 @@ public:
                 continue;
             }
 
-            CCPoint pos = CCPoint(e.x, e.y);
-            float fillAlpha = e.down ? 0.45f : 0.f;  // releases are hollow rings
-            m_draw->drawCircle(
-                pos, cfg.circleSize, toColor4F(color, fillAlpha),
+            auto node = CCNode::create();
+            node->setPosition(CCPoint(e.x, e.y));
+
+            auto draw = CCDrawNode::create();
+            float fillAlpha = e.down ? 0.45f : 0.f; // releases are hollow rings
+            draw->drawCircle(
+                CCPoint(0.f, 0.f), cfg.circleSize, toColor4F(color, fillAlpha),
                 1.5f, toColor4F(color, 1.f), 32
             );
+            node->addChild(draw);
 
             auto label = CCLabelBMFont::create(text.c_str(), "bigFont.fnt");
             label->setScale(cfg.circleLabelScale);
             label->setColor(color);
-            float offset = cfg.circleSize + 6.f;
-            label->setPosition(CCPoint(e.x, e.down ? e.y + offset : e.y - offset));
-            m_labels->addChild(label);
+            float offset = cfg.circleSize + 3.f;
+            if (cfg.labelsBeside) {
+                // clicks: number on the left, releases: on the right
+                label->setAnchorPoint(CCPoint(e.down ? 1.f : 0.f, 0.5f));
+                label->setPosition(CCPoint(e.down ? -offset : offset, 0.f));
+            } else {
+                label->setPosition(CCPoint(0.f, e.down ? offset + 3.f : -offset - 3.f));
+            }
+            node->addChild(label);
+
+            node->setVisible(m_always);
+            this->addChild(node);
+            m_nodes[i] = node;
+        }
+    }
+
+    // hide everything that hasn't been reached yet
+    void hideAll() {
+        if (m_always) return;
+        for (auto node : m_nodes) {
+            if (node) {
+                node->stopAllActions();
+                node->setScale(1.f);
+                node->setVisible(false);
+            }
+        }
+    }
+
+    void reveal(size_t index, bool animate) {
+        if (m_always || index >= m_nodes.size()) return;
+        auto node = m_nodes[index];
+        if (!node) return;
+        node->setVisible(true);
+        node->stopAllActions();
+        if (animate) {
+            node->setScale(0.2f);
+            node->runAction(CCEaseBackOut::create(CCScaleTo::create(0.2f, 1.f)));
+        } else {
+            node->setScale(1.f);
         }
     }
 };
 
 // ---------------------------------------------------------------------------
-// on-screen counter
+// tally counter (like "3-4: 24")
+// ---------------------------------------------------------------------------
+
+class TallyCounter : public CCNode {
+protected:
+    std::vector<std::pair<int, int>> m_buckets;
+    std::vector<int> m_counts;
+    std::vector<CCLabelBMFont*> m_labels;
+    CCLabelBMFont* m_totalLabel = nullptr;
+    int m_total = 0;
+
+    bool init() override {
+        if (!CCNode::init()) return false;
+        this->setID("frame-window-tally"_spr);
+        return true;
+    }
+
+    static std::string bucketName(std::pair<int, int> const& b) {
+        if (b.first == b.second) return std::to_string(b.first);
+        return std::to_string(b.first) + "-" + std::to_string(b.second);
+    }
+
+    void setLine(size_t i) {
+        std::string text = bucketName(m_buckets[i]) + ": " + std::to_string(m_counts[i]);
+        m_labels[i]->setString(text.c_str());
+    }
+
+    void setTotal() {
+        if (!m_totalLabel) return;
+        std::string text = "Total: " + std::to_string(m_total);
+        m_totalLabel->setString(text.c_str());
+    }
+
+public:
+    static TallyCounter* create() {
+        auto ret = new TallyCounter();
+        if (ret->init()) {
+            ret->autorelease();
+            return ret;
+        }
+        delete ret;
+        return nullptr;
+    }
+
+    void rebuild(Config const& cfg) {
+        this->removeAllChildrenWithCleanup(true);
+        m_labels.clear();
+        m_totalLabel = nullptr;
+        m_buckets = parseBuckets(cfg.buckets, cfg.minRange, cfg.maxRange);
+        m_counts.assign(m_buckets.size(), 0);
+        m_total = 0;
+
+        auto win = CCDirector::get()->getWinSize();
+        float x = cfg.counterRight ? win.width - 6.f : 6.f;
+        float anchorX = cfg.counterRight ? 1.f : 0.f;
+        float lineHeight = 34.f * cfg.counterScale;
+        float y = win.height - 28.f;
+
+        // easiest at the top, hardest (red) at the bottom
+        m_labels.assign(m_buckets.size(), nullptr);
+        for (size_t n = 0; n < m_buckets.size(); ++n) {
+            size_t i = m_buckets.size() - 1 - n;
+            auto label = CCLabelBMFont::create("", "bigFont.fnt");
+            label->setAnchorPoint(CCPoint(anchorX, 1.f));
+            label->setPosition(CCPoint(x, y));
+            label->setScale(cfg.counterScale);
+            label->setColor(windowColor(m_buckets[i].first, cfg.maxRange));
+            this->addChild(label);
+            m_labels[i] = label;
+            setLine(i);
+            y -= lineHeight;
+        }
+        if (cfg.showTotal) {
+            m_totalLabel = CCLabelBMFont::create("", "bigFont.fnt");
+            m_totalLabel->setAnchorPoint(CCPoint(anchorX, 1.f));
+            m_totalLabel->setPosition(CCPoint(x, y - lineHeight * 0.2f));
+            m_totalLabel->setScale(cfg.counterScale * 0.85f);
+            this->addChild(m_totalLabel);
+            setTotal();
+        }
+    }
+
+    void reset() {
+        for (size_t i = 0; i < m_counts.size(); ++i) {
+            m_counts[i] = 0;
+            setLine(i);
+        }
+        m_total = 0;
+        setTotal();
+    }
+
+    void add(int window) {
+        for (size_t i = 0; i < m_buckets.size(); ++i) {
+            if (window >= m_buckets[i].first && window <= m_buckets[i].second) {
+                m_counts[i]++;
+                setLine(i);
+                break;
+            }
+        }
+        m_total++;
+        setTotal();
+    }
+};
+
+// ---------------------------------------------------------------------------
+// on-screen counter + driver for circles / tally / ding
 // ---------------------------------------------------------------------------
 
 class FrameCounterNode : public CCNode {
 protected:
     CCLabelBMFont* m_label = nullptr;
-    CCLabelBMFont* m_sideLabel = nullptr;
+    CCLabelBMFont* m_lastLabel = nullptr;
+    TallyCounter* m_tally = nullptr;
     WindowOverlay* m_overlay = nullptr;
     Config m_config;
     std::string m_fontFile;
     std::string m_lastText;
     std::string m_overlaySig;
-    int m_overlayVersion = -1;
+    std::string m_tallySig;
+    int m_dataVersion = -1;
     float m_settingsTimer = 0.f;
     unsigned long long m_renderFrames = 0;
     std::optional<int> m_lastDeathTick;
     bool m_diedThisAttempt = false;
+
+    // which inputs have been passed in the current attempt
+    size_t m_passIdx = 0;
+    int m_passTick = std::numeric_limits<int>::max();
+    bool m_needRecount = true;
 
     bool init() override {
         if (!CCNode::init()) return false;
@@ -1031,8 +1346,12 @@ protected:
         m_label = CCLabelBMFont::create("", m_fontFile.c_str());
         this->addChild(m_label);
 
-        m_sideLabel = CCLabelBMFont::create("", "bigFont.fnt");
-        this->addChild(m_sideLabel);
+        m_lastLabel = CCLabelBMFont::create("", "bigFont.fnt");
+        m_lastLabel->setVisible(false);
+        this->addChild(m_lastLabel);
+
+        m_tally = TallyCounter::create();
+        this->addChild(m_tally);
 
         this->applyConfig();
         this->scheduleUpdate();
@@ -1073,53 +1392,86 @@ protected:
         m_label->setOpacity(m_config.opacity);
         m_label->setColor(m_config.color);
 
-        bool sideRight = m_config.sidePosition != "Left";
-        m_sideLabel->setAnchorPoint(CCPoint(sideRight ? 1.f : 0.f, 0.5f));
-        m_sideLabel->setPosition(CCPoint(sideRight ? win.width - 8.f : 8.f, win.height / 2.f));
-        m_sideLabel->setScale(m_config.sideScale);
+        // the "last timing" label goes on the opposite side of the tally
+        bool lastRight = !m_config.counterRight;
+        m_lastLabel->setAnchorPoint(CCPoint(lastRight ? 1.f : 0.f, 0.5f));
+        m_lastLabel->setPosition(CCPoint(lastRight ? win.width - 8.f : 8.f, win.height / 2.f));
+        m_lastLabel->setScale(m_config.lastScale);
 
         m_lastText.clear();
     }
 
-    void refreshOverlay() {
-        if (!m_overlay) return;
+    // rebuild circles / tally when results or settings change
+    void refreshVisuals() {
         auto& fw = FW::get();
-        std::string sig = m_config.overlaySignature();
-        if (sig != m_overlaySig || fw.resultsVersion != m_overlayVersion) {
-            m_overlaySig = sig;
-            m_overlayVersion = fw.resultsVersion;
+        std::string oSig = m_config.overlaySignature();
+        std::string tSig = m_config.counterSignature();
+        bool dataChanged = fw.resultsVersion != m_dataVersion;
+        if (m_overlay && (dataChanged || oSig != m_overlaySig)) {
             m_overlay->rebuild(m_config, fw.run);
+            m_needRecount = true;
+        }
+        if (dataChanged || tSig != m_tallySig) {
+            m_tally->rebuild(m_config);
+            m_needRecount = true;
+        }
+        m_overlaySig = oSig;
+        m_tallySig = tSig;
+        m_dataVersion = fw.resultsVersion;
+    }
+
+    void passInput(size_t index, bool live, int& dings) {
+        auto& fw = FW::get();
+        auto const& e = fw.run[index];
+        if (m_overlay) m_overlay->reveal(index, live);
+        if (!isCountable(e, m_config)) return;
+        int w = e.window();
+        m_tally->add(w);
+
+        std::string text = std::to_string(w) + (w == 1 ? " frame" : " frames");
+        m_lastLabel->setString(text.c_str());
+        m_lastLabel->setColor(windowColor(w, m_config.maxRange));
+
+        if (live && m_config.ding && dings < 3) {
+            dings++;
+            Ding::get().play(w, m_config.maxRange, m_config.dingVolume);
         }
     }
 
-    void updateSideCounter(PlayLayer* pl) {
+    // inputs with tick < current tick have been processed ("passed")
+    void updatePassed(PlayLayer* pl) {
         auto& fw = FW::get();
-        if (!m_config.showSide || fw.analyzing || fw.run.empty()) {
-            m_sideLabel->setVisible(false);
-            return;
-        }
         int tick = currentTick(pl);
-        size_t end = firstIndexAtOrAfter(fw.run, tick + 1);
-        InputEvent const* last = nullptr;
-        for (size_t k = end; k-- > 0;) {
-            auto const& e = fw.run[k];
-            if (e.status != 1) continue;
-            if (e.down && !m_config.showPresses) continue;
-            if (!e.down && !m_config.showReleases) continue;
-            int w = e.window();
-            if (e.capped() || w > m_config.maxRange || w < m_config.minRange) continue;
-            last = &e;
-            break;
+        int dings = 0;
+
+        if (m_needRecount || tick < m_passTick) {
+            // new attempt or practice respawn: recount silently
+            m_needRecount = false;
+            if (m_overlay) m_overlay->hideAll();
+            m_tally->reset();
+            m_lastLabel->setString("");
+            m_passIdx = 0;
+            while (m_passIdx < fw.run.size() && fw.run[m_passIdx].tick < tick) {
+                passInput(m_passIdx, false, dings);
+                ++m_passIdx;
+            }
+        } else {
+            while (m_passIdx < fw.run.size() && fw.run[m_passIdx].tick < tick) {
+                passInput(m_passIdx, true, dings);
+                ++m_passIdx;
+            }
         }
-        if (!last) {
-            m_sideLabel->setVisible(false);
-            return;
+        m_passTick = tick;
+
+        bool hasResults = false;
+        for (auto const& e : fw.run) {
+            if (e.status != 0) {
+                hasResults = true;
+                break;
+            }
         }
-        int w = last->window();
-        std::string text = std::to_string(w) + (w == 1 ? " frame" : " frames");
-        m_sideLabel->setString(text.c_str());
-        m_sideLabel->setColor(windowColor(w, m_config.maxRange));
-        m_sideLabel->setVisible(true);
+        m_tally->setVisible(m_config.showCounter && hasResults);
+        m_lastLabel->setVisible(m_config.showLast && hasResults && m_passIdx > 0);
     }
 
 public:
@@ -1135,13 +1487,14 @@ public:
 
     void setOverlay(WindowOverlay* overlay) {
         m_overlay = overlay;
-        m_overlayVersion = -1;
-        this->refreshOverlay();
+        m_dataVersion = -1;
+        this->refreshVisuals();
     }
 
     void onReset() {
         m_renderFrames = 0;
         m_diedThisAttempt = false;
+        m_needRecount = true;
     }
 
     void onDeath(int tick) {
@@ -1161,12 +1514,13 @@ public:
             m_config = readConfig();
             this->applyConfig();
         }
-        this->refreshOverlay();
+        this->refreshVisuals();
 
         if (fw.analyzing) {
-            this->setVisible(true);
             m_label->setVisible(true);
-            m_sideLabel->setVisible(false);
+            m_lastLabel->setVisible(false);
+            m_tally->setVisible(false);
+            m_needRecount = true;
             char buf[160];
             size_t total = std::max<size_t>(1, fw.progressTotal);
             std::snprintf(
@@ -1182,8 +1536,7 @@ public:
             return;
         }
 
-        this->setVisible(true);
-        this->updateSideCounter(pl);
+        this->updatePassed(pl);
 
         bool playerAlive = pl->m_player1 && !pl->m_player1->m_isDead;
         if (!pl->m_isPaused && playerAlive && !pl->m_hasCompletedLevel) {
