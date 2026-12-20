@@ -5,7 +5,7 @@
 	},
 	"id": "local.frame-counter",
 	"name": "Frame Counter & Windows",
-	"version": "v2.2.0",
+	"version": "v2.2.1",
 	"developer": "You",
 	"description": "Frame counter plus frame-window analysis: record a run, analyze it, and replay it with circles showing how many frames each click had.",
 	"settings": {
@@ -142,15 +142,15 @@
 			"min": 10,
 			"max": 960,
 			"name": "Max Survive Ticks",
-			"description": "A moved click must survive until shortly after your next click, but never longer than this many ticks (240 = 1 second)."
+			"description": "A moved click has to survive until your next click, but never longer than this many ticks (240 = 1 second)."
 		},
-		"fw-grace": {
+		"fw-after-next": {
 			"type": "int",
-			"default": 15,
+			"default": 0,
 			"min": 0,
 			"max": 240,
 			"name": "Ticks After Next Click",
-			"description": "How long past your next click a moved click still has to survive."
+			"description": "0 = a moved click only has to survive until your next click, so the next click's timing can't shrink this click's window. Raise it to also blame deaths that happen shortly after the next click."
 		},
 		"fw-analyze-releases": {
 			"type": "bool",
