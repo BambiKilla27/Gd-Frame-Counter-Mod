@@ -5,7 +5,7 @@
 	},
 	"id": "local.frame-counter",
 	"name": "Frame Counter & Windows",
-	"version": "v2.0.0",
+	"version": "v2.0.1",
 	"developer": "You",
 	"description": "Frame counter plus frame-window analysis: record a run, analyze it, and replay it with circles showing how many frames each click had.",
 	"settings": {
@@ -176,6 +176,12 @@
 			"default": true,
 			"name": "Show Unknown (?)",
 			"description": "Show a gray ? for inputs the analysis couldn't check (the replay went out of sync there)."
+		},
+		"fw-show-capped": {
+			"type": "bool",
+			"default": true,
+			"name": "Show Over Max (gray)",
+			"description": "Show a gray circle for clicks whose window is bigger than Max Frames."
 		},
 		"fw-circle-size": {
 			"type": "float",
