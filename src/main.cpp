@@ -90,20 +90,20 @@ protected:
         auto win = CCDirector::get()->getWinSize();
         constexpr float margin = 4.f;
 
-        CCPoint anchor = {0.f, 0.f};
-        CCPoint pos = {margin, margin};
+        CCPoint anchor = CCPoint(0.f, 0.f);
+        CCPoint pos = CCPoint(margin, margin);
         CCTextAlignment align = kCCTextAlignmentLeft;
 
         if (m_config.position == "Top Left") {
-            anchor = {0.f, 1.f};
-            pos = {margin, win.height - margin};
+            anchor = CCPoint(0.f, 1.f);
+            pos = CCPoint(margin, win.height - margin);
         } else if (m_config.position == "Top Right") {
-            anchor = {1.f, 1.f};
-            pos = {win.width - margin, win.height - margin};
+            anchor = CCPoint(1.f, 1.f);
+            pos = CCPoint(win.width - margin, win.height - margin);
             align = kCCTextAlignmentRight;
         } else if (m_config.position == "Bottom Right") {
-            anchor = {1.f, 0.f};
-            pos = {win.width - margin, margin};
+            anchor = CCPoint(1.f, 0.f);
+            pos = CCPoint(win.width - margin, margin);
             align = kCCTextAlignmentRight;
         }
 
