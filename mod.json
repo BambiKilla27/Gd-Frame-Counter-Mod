@@ -4,10 +4,10 @@
 		"win": "2.2081"
 	},
 	"id": "local.frame-counter",
-	"name": "Frame Counter",
-	"version": "v1.0.0",
+	"name": "Frame Counter & Windows",
+	"version": "v2.0.0",
 	"developer": "You",
-	"description": "Shows the current physics tick, rendered frame, level time and the tick you last died on while playing a level.",
+	"description": "Frame counter plus frame-window analysis: record a run, analyze it, and replay it with circles showing how many frames each click had.",
 	"settings": {
 		"display-title": {
 			"type": "title",
@@ -23,7 +23,7 @@
 			"type": "bool",
 			"default": true,
 			"name": "Show Tick",
-			"description": "The physics tick of the current attempt (GD runs physics at 240 ticks per second). This is the same 'frame' number that macro bots use, and it rewinds correctly when you respawn at a checkpoint in practice mode."
+			"description": "The 240 Hz physics tick of the current attempt (based on level time)."
 		},
 		"show-frames": {
 			"type": "bool",
@@ -58,7 +58,12 @@
 			"default": "Bottom Left",
 			"name": "Position",
 			"description": "Which corner of the screen the counter sits in.",
-			"one-of": ["Top Left", "Top Right", "Bottom Left", "Bottom Right"]
+			"one-of": [
+				"Top Left",
+				"Top Right",
+				"Bottom Left",
+				"Bottom Right"
+			]
 		},
 		"single-line": {
 			"type": "bool",
@@ -70,7 +75,11 @@
 			"type": "string",
 			"default": "Big Font",
 			"name": "Font",
-			"one-of": ["Big Font", "Chat Font", "Gold Font"]
+			"one-of": [
+				"Big Font",
+				"Chat Font",
+				"Gold Font"
+			]
 		},
 		"scale": {
 			"type": "float",
@@ -95,8 +104,126 @@
 		},
 		"color": {
 			"type": "rgb",
-			"default": [255, 255, 255],
+			"default": [
+				255,
+				255,
+				255
+			],
 			"name": "Text Color"
+		},
+		"fw-title": {
+			"type": "title",
+			"name": "Frame Windows",
+			"description": "Pause menu: Rec, Replay, Analyze, Clear Run. Turn OFF Click Between Steps, noclip and speedhack while recording and analyzing."
+		},
+		"fw-min": {
+			"type": "int",
+			"default": 1,
+			"min": 1,
+			"max": 240,
+			"name": "Range: Min Frames",
+			"description": "Only show clicks whose window is at least this many frames."
+		},
+		"fw-max": {
+			"type": "int",
+			"default": 20,
+			"min": 1,
+			"max": 240,
+			"name": "Range: Max Frames",
+			"description": "Only show clicks whose window is at most this many frames. The analysis also stops counting here, so lower = faster."
+		},
+		"fw-lookahead": {
+			"type": "int",
+			"default": 60,
+			"min": 5,
+			"max": 480,
+			"name": "Survive Ticks",
+			"description": "How many ticks (240 = 1 second) the player has to stay alive after a moved click for that timing to count as OK."
+		},
+		"fw-analyze-releases": {
+			"type": "bool",
+			"default": true,
+			"name": "Analyze Releases",
+			"description": "Also find frame windows for releases (wave/ship/holds). Roughly doubles analysis time."
+		},
+		"fw-speed": {
+			"type": "int",
+			"default": 50,
+			"min": 5,
+			"max": 500,
+			"name": "Analysis Speed",
+			"description": "Milliseconds of simulation per frame while analyzing. Higher is faster but the game looks frozen."
+		},
+		"fw-show-circles": {
+			"type": "bool",
+			"default": true,
+			"name": "Show Circles",
+			"description": "Draw a circle where each click/release happened, with its frame window."
+		},
+		"fw-show-presses": {
+			"type": "bool",
+			"default": true,
+			"name": "Show Clicks"
+		},
+		"fw-show-releases": {
+			"type": "bool",
+			"default": true,
+			"name": "Show Releases",
+			"description": "Releases are drawn as hollow rings, with the number below."
+		},
+		"fw-show-unknown": {
+			"type": "bool",
+			"default": true,
+			"name": "Show Unknown (?)",
+			"description": "Show a gray ? for inputs the analysis couldn't check (the replay went out of sync there)."
+		},
+		"fw-circle-size": {
+			"type": "float",
+			"default": 7.0,
+			"min": 2.0,
+			"max": 30.0,
+			"name": "Circle Size",
+			"control": {
+				"slider": true,
+				"slider-step": 0.5
+			}
+		},
+		"fw-label-scale": {
+			"type": "float",
+			"default": 0.35,
+			"min": 0.1,
+			"max": 1.0,
+			"name": "Circle Number Size",
+			"control": {
+				"slider": true,
+				"slider-step": 0.05
+			}
+		},
+		"fw-show-side": {
+			"type": "bool",
+			"default": true,
+			"name": "Show Side Counter",
+			"description": "Big colored counter with the frame window of the last click you passed."
+		},
+		"fw-side-position": {
+			"type": "string",
+			"default": "Right",
+			"one-of": [
+				"Left",
+				"Right"
+			],
+			"name": "Side Counter Side"
+		},
+		"fw-side-scale": {
+			"type": "float",
+			"default": 0.8,
+			"min": 0.2,
+			"max": 2.0,
+			"name": "Side Counter Size",
+			"control": {
+				"slider": true,
+				"slider-step": 0.05
+			}
 		}
 	}
 }
