@@ -115,6 +115,7 @@ struct Config {
     bool showPresses = true;
     bool showReleases = true;
     bool showUnknown = true;
+    bool showCapped = true;
     float circleSize = 7.f;
     float circleLabelScale = 0.35f;
     bool showSide = true;
@@ -124,8 +125,8 @@ struct Config {
     std::string overlaySignature() const {
         char buf[256];
         std::snprintf(
-            buf, sizeof(buf), "%d|%d|%d|%d|%d|%d|%.3f|%.3f",
-            minRange, maxRange, showCircles, showPresses, showReleases, showUnknown,
+            buf, sizeof(buf), "%d|%d|%d|%d|%d|%d|%d|%.3f|%.3f",
+            minRange, maxRange, showCircles, showPresses, showReleases, showUnknown, showCapped,
             circleSize, circleLabelScale
         );
         return buf;
@@ -160,6 +161,7 @@ static Config readConfig() {
     c.showPresses     = mod->getSettingValue<bool>("fw-show-presses");
     c.showReleases    = mod->getSettingValue<bool>("fw-show-releases");
     c.showUnknown     = mod->getSettingValue<bool>("fw-show-unknown");
+    c.showCapped      = mod->getSettingValue<bool>("fw-show-capped");
     c.circleSize      = static_cast<float>(mod->getSettingValue<double>("fw-circle-size"));
     c.circleLabelScale = static_cast<float>(mod->getSettingValue<double>("fw-label-scale"));
     c.showSide        = mod->getSettingValue<bool>("fw-show-side");
@@ -247,6 +249,25 @@ public:
     // analysis progress (for the on-screen label)
     size_t progressDone = 0;
     size_t progressTotal = 0;
+
+    // The analysis counts ticks itself instead of trusting the level time
+    // after a checkpoint is loaded.
+    int simTick = 0;
+
+    // diagnostics
+    int statTests = 0;
+    long long statTicks = 0;
+    int statDeaths = 0;
+    int statRestores = 0;
+    int statRestoreMismatch = 0;
+    int statStepLogs = 0;
+    float checkpointPlayerX = 0.f;
+    float checkpointPlayerY = 0.f;
+    std::chrono::steady_clock::time_point analysisStart;
+
+    int tickNow(PlayLayer* pl) const {
+        return analyzing ? simTick : currentTick(pl);
+    }
 
     // -----------------------------------------------------------------------
     // files
@@ -496,7 +517,30 @@ public:
         pl->resetLevel();
 
         int t0 = currentTick(pl);
+        simTick = t0;
         computeCheckpoints(t0);
+
+        statTests = 0;
+        statTicks = 0;
+        statDeaths = 0;
+        statRestores = 0;
+        statRestoreMismatch = 0;
+        statStepLogs = 0;
+        analysisStart = std::chrono::steady_clock::now();
+        log::info(
+            "[FW] analysis start: {} inputs, {} to analyze, start tick {}, levelTime {:.5f}, cap {}, lookahead {}",
+            run.size(), progressTotal, t0, pl->m_gameState.m_levelTime, cap, lookahead
+        );
+        log::info(
+            "[FW] first inputs: {}",
+            [&] {
+                std::string out;
+                for (size_t i = 0; i < std::min<size_t>(run.size(), 8); ++i) {
+                    out += fmt::format("[t{} {} b{} f{}] ", run[i].tick, run[i].down ? "down" : "up", run[i].button, run[i].flag ? 1 : 0);
+                }
+                return out;
+            }()
+        );
 
         cur = nextAnalyzable(0);
         if (cur >= run.size()) {
@@ -510,13 +554,30 @@ public:
 
     // advance the game by exactly one tick
     bool stepTick(PlayLayer* pl) {
-        int t0 = currentTick(pl);
+        unsigned int p0 = pl->m_gameState.m_currentProgress;
+        double lt0 = pl->m_gameState.m_levelTime;
         for (int i = 0; i < 4; ++i) {
             inSim = true;
             pl->update(1.f / 240.f);
             inSim = false;
-            if (simDied || currentTick(pl) > t0) return true;
+            unsigned int p1 = pl->m_gameState.m_currentProgress;
+            double lt1 = pl->m_gameState.m_levelTime;
+            if (p1 != p0 || lt1 != lt0 || simDied) {
+                int ticks = static_cast<int>(std::lround((lt1 - lt0) * 240.0));
+                if (ticks < 1) ticks = 1;
+                if (statStepLogs < 12) {
+                    statStepLogs++;
+                    log::info(
+                        "[FW] step: updates {} progress {}->{} levelTime {:.5f}->{:.5f} ticks {} simTick {}",
+                        i + 1, p0, p1, lt0, lt1, ticks, simTick
+                    );
+                }
+                simTick += ticks;
+                statTicks += ticks;
+                return true;
+            }
         }
+        log::warn("[FW] game did not advance (simTick {}, progress {}, levelTime {:.5f})", simTick, p0, lt0);
         return false;
     }
 
@@ -524,7 +585,11 @@ public:
         pl->removeAllCheckpoints();
         checkpoint = pl->createCheckpoint();
         if (checkpoint) pl->storeCheckpoint(checkpoint);
-        checkpointTick = currentTick(pl);
+        checkpointTick = simTick;
+        if (pl->m_player1) {
+            checkpointPlayerX = pl->m_player1->getPositionX();
+            checkpointPlayerY = pl->m_player1->getPositionY();
+        }
     }
 
     int restoreCheckpoint(PlayLayer* pl) {
@@ -532,9 +597,22 @@ public:
         if (checkpoint) pl->storeCheckpoint(checkpoint);
         lastTick = -1;
         pl->resetLevel();
-        int t = currentTick(pl);
-        pendingHolds = heldPairsAt(t);
-        return t;
+        simTick = checkpointTick;
+        statRestores++;
+        if (pl->m_player1) {
+            float dx = pl->m_player1->getPositionX() - checkpointPlayerX;
+            float dy = pl->m_player1->getPositionY() - checkpointPlayerY;
+            bool mismatch = std::abs(dx) > 0.01f || std::abs(dy) > 0.01f;
+            if (mismatch) statRestoreMismatch++;
+            if (statRestores <= 5 || (mismatch && statRestoreMismatch <= 5)) {
+                log::info(
+                    "[FW] restore #{}: checkpoint tick {}, levelTime tick now {}, player dx {:.3f} dy {:.3f}",
+                    statRestores, checkpointTick, currentTick(pl), dx, dy
+                );
+            }
+        }
+        pendingHolds = heldPairsAt(simTick);
+        return simTick;
     }
 
     // 0 = survived, 1 = died, -1 = simulation error
@@ -544,9 +622,13 @@ public:
         injectIdx = firstIndexAtOrAfter(list, t);
         simDied = false;
         simEnd = false;
-        while (currentTick(pl) <= horizon) {
+        statTests++;
+        while (simTick <= horizon) {
             if (!stepTick(pl)) return -1;
-            if (simDied) return 1;
+            if (simDied) {
+                statDeaths++;
+                return 1;
+            }
             if (simEnd || pl->m_levelEndAnimationStarted) return 0;
         }
         return 0;
@@ -626,6 +708,14 @@ public:
 
     void nextInput(PlayLayer* pl) {
         progressDone++;
+        if (progressDone <= 40) {
+            auto const& e = run[cur];
+            log::info(
+                "[FW] input #{} tick {} {} b{}: checkpoint {} status {} early {}{} late {}{}",
+                cur, e.tick, e.down ? "down" : "up", e.button, checkpointTick, e.status,
+                e.early, e.earlyCapped ? "+" : "", e.late, e.lateCapped ? "+" : ""
+            );
+        }
         size_t next = nextAnalyzable(cur + 1);
         if (next >= run.size()) {
             finish(pl, "");
@@ -651,7 +741,7 @@ public:
     void workUnit(PlayLayer* pl) {
         switch (phase) {
             case Phase::Advance: {
-                if (currentTick(pl) >= checkpointTicks[cur]) {
+                if (simTick >= checkpointTicks[cur]) {
                     takeCheckpoint(pl);
                     if (!checkpoint) {
                         finish(pl, "Couldn't create a practice checkpoint.");
@@ -669,7 +759,7 @@ public:
                 if (simDied) {
                     markRestUnknown(cur);
                     char buf[128];
-                    std::snprintf(buf, sizeof(buf), "The replay died at tick %d (desync).", currentTick(pl));
+                    std::snprintf(buf, sizeof(buf), "The replay died at tick %d (desync).", simTick);
                     finish(pl, buf);
                     return;
                 }
@@ -795,18 +885,29 @@ public:
         resultsVersion++;
         save();
 
-        int ok = 0, unknown = 0, tight = 0;
+        int ok = 0, unknown = 0, tight = 0, over = 0;
         auto cfg = readConfig();
         for (auto const& e : run) {
             if (e.status == 1) {
                 ok++;
-                if (!e.capped() && e.window() <= cfg.maxRange) tight++;
+                if (e.capped() || e.window() > cfg.maxRange) over++;
+                else if (e.window() >= cfg.minRange) tight++;
             }
             if (e.status == 2) unknown++;
         }
+        double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - analysisStart).count();
         std::string msg = reason.empty() ? std::string("Analysis done.") : reason;
-        msg += "\nAnalyzed: " + std::to_string(ok) + "  |  within range: " + std::to_string(tight) +
-               "  |  unknown: " + std::to_string(unknown);
+        char buf[512];
+        std::snprintf(
+            buf, sizeof(buf),
+            "\nAnalyzed: %d | in range: %d | over max: %d | unknown: %d"
+            "\nTests: %d | deaths: %d | ticks: %lld | %.1fs"
+            "\nRestores: %d (moved: %d)",
+            ok, tight, over, unknown, statTests, statDeaths, statTicks, secs,
+            statRestores, statRestoreMismatch
+        );
+        msg += buf;
+        log::info("[FW] {}", msg);
         // pause so the level doesn't start playing behind the popup
         if (!pl->m_isPaused) pl->pauseGame(false);
         FLAlertLayer::create("Frame Windows", msg.c_str(), "OK")->show();
@@ -868,9 +969,15 @@ public:
             ccColor3B color;
             if (e.status == 1) {
                 int w = e.window();
-                if (e.capped() || w > cfg.maxRange || w < cfg.minRange) continue;
-                text = std::to_string(w);
-                color = windowColor(w, cfg.maxRange);
+                if (w < cfg.minRange) continue;
+                if (e.capped() || w > cfg.maxRange) {
+                    if (!cfg.showCapped) continue;
+                    text = ">" + std::to_string(cfg.maxRange);
+                    color = ccColor3B{110, 110, 110};
+                } else {
+                    text = std::to_string(w);
+                    color = windowColor(w, cfg.maxRange);
+                }
             } else if (e.status == 2) {
                 if (!cfg.showUnknown) continue;
                 text = "?";
@@ -1151,7 +1258,7 @@ class $modify(FWBaseLayer, GJBaseGameLayer) {
         if (isCurrentPlayLayer(this)) {
             auto pl = PlayLayer::get();
             auto& fw = FW::get();
-            int tick = currentTick(pl);
+            int tick = fw.tickNow(pl);
             if (tick != fw.lastTick) {
                 fw.lastTick = tick;
                 fw.onNewTick(pl, tick);
