@@ -5,7 +5,7 @@
 	},
 	"id": "local.frame-counter",
 	"name": "Frame Counter & Windows",
-	"version": "v2.0.1",
+	"version": "v2.1.0",
 	"developer": "You",
 	"description": "Frame counter plus frame-window analysis: record a run, analyze it, and replay it with circles showing how many frames each click had.",
 	"settings": {
@@ -122,7 +122,7 @@
 			"min": 1,
 			"max": 240,
 			"name": "Range: Min Frames",
-			"description": "Only show clicks whose window is at least this many frames."
+			"description": "Only show and count timings with at least this many frames."
 		},
 		"fw-max": {
 			"type": "int",
@@ -130,15 +130,27 @@
 			"min": 1,
 			"max": 240,
 			"name": "Range: Max Frames",
-			"description": "Only show clicks whose window is at most this many frames. The analysis also stops counting here, so lower = faster."
+			"description": "Only show and count timings with at most this many frames. The analysis also stops counting here, so lower = faster."
 		},
-		"fw-lookahead": {
+		"fw-analysis-title": {
+			"type": "title",
+			"name": "Analysis"
+		},
+		"fw-max-survive": {
 			"type": "int",
-			"default": 60,
-			"min": 5,
-			"max": 480,
-			"name": "Survive Ticks",
-			"description": "How many ticks (240 = 1 second) the player has to stay alive after a moved click for that timing to count as OK."
+			"default": 240,
+			"min": 10,
+			"max": 960,
+			"name": "Max Survive Ticks",
+			"description": "A moved click must survive until shortly after your next click, but never longer than this many ticks (240 = 1 second)."
+		},
+		"fw-grace": {
+			"type": "int",
+			"default": 15,
+			"min": 0,
+			"max": 240,
+			"name": "Ticks After Next Click",
+			"description": "How long past your next click a moved click still has to survive."
 		},
 		"fw-analyze-releases": {
 			"type": "bool",
@@ -154,11 +166,34 @@
 			"name": "Analysis Speed",
 			"description": "Milliseconds of simulation per frame while analyzing. Higher is faster but the game looks frozen."
 		},
+		"fw-circles-title": {
+			"type": "title",
+			"name": "Circles"
+		},
 		"fw-show-circles": {
 			"type": "bool",
 			"default": true,
-			"name": "Show Circles",
-			"description": "Draw a circle where each click/release happened, with its frame window."
+			"name": "Show Circles"
+		},
+		"fw-circles-mode": {
+			"type": "string",
+			"default": "Appear as you pass",
+			"one-of": [
+				"Appear as you pass",
+				"Always"
+			],
+			"name": "Circles Appear",
+			"description": "Pop in when the click happens, or always be visible."
+		},
+		"fw-label-position": {
+			"type": "string",
+			"default": "Left / Right",
+			"one-of": [
+				"Left / Right",
+				"Above / Below"
+			],
+			"name": "Number Position",
+			"description": "Left / Right: clicks have the number on the left, releases on the right."
 		},
 		"fw-show-presses": {
 			"type": "bool",
@@ -169,19 +204,19 @@
 			"type": "bool",
 			"default": true,
 			"name": "Show Releases",
-			"description": "Releases are drawn as hollow rings, with the number below."
+			"description": "Releases are drawn as hollow rings."
 		},
 		"fw-show-unknown": {
 			"type": "bool",
 			"default": true,
 			"name": "Show Unknown (?)",
-			"description": "Show a gray ? for inputs the analysis couldn't check (the replay went out of sync there)."
+			"description": "Gray ? for inputs the analysis couldn't check."
 		},
 		"fw-show-capped": {
 			"type": "bool",
-			"default": true,
+			"default": false,
 			"name": "Show Over Max (gray)",
-			"description": "Show a gray circle for clicks whose window is bigger than Max Frames."
+			"description": "Gray circle for timings bigger than Max Frames."
 		},
 		"fw-circle-size": {
 			"type": "float",
@@ -205,31 +240,85 @@
 				"slider-step": 0.05
 			}
 		},
-		"fw-show-side": {
+		"fw-counter-title": {
+			"type": "title",
+			"name": "Timing Counter"
+		},
+		"fw-show-counter": {
 			"type": "bool",
 			"default": true,
-			"name": "Show Side Counter",
-			"description": "Big colored counter with the frame window of the last click you passed."
+			"name": "Show Timing Counter",
+			"description": "List of frame ranges that counts up as you pass each timing."
 		},
-		"fw-side-position": {
+		"fw-buckets": {
 			"type": "string",
-			"default": "Right",
+			"default": "1,2,3,4,5,6,8,10,12,15,20",
+			"name": "Counter Ranges",
+			"description": "Upper end of each line, separated by commas. 1,2,4,8 gives lines 1, 2, 3-4 and 5-8."
+		},
+		"fw-counter-side": {
+			"type": "string",
+			"default": "Left",
 			"one-of": [
 				"Left",
 				"Right"
 			],
-			"name": "Side Counter Side"
+			"name": "Counter Side"
 		},
-		"fw-side-scale": {
+		"fw-counter-scale": {
+			"type": "float",
+			"default": 0.45,
+			"min": 0.1,
+			"max": 1.5,
+			"name": "Counter Size",
+			"control": {
+				"slider": true,
+				"slider-step": 0.05
+			}
+		},
+		"fw-show-total": {
+			"type": "bool",
+			"default": true,
+			"name": "Show Total"
+		},
+		"fw-show-last": {
+			"type": "bool",
+			"default": false,
+			"name": "Show Last Timing",
+			"description": "Big label with the frame window of the last timing, on the other side of the screen."
+		},
+		"fw-last-scale": {
 			"type": "float",
 			"default": 0.8,
 			"min": 0.2,
 			"max": 2.0,
-			"name": "Side Counter Size",
+			"name": "Last Timing Size",
+			"control": {
+				"slider": true,
+				"slider-step": 0.05
+			}
+		},
+		"fw-ding": {
+			"type": "bool",
+			"default": true,
+			"name": "Ding",
+			"description": "Ding on every timing: higher = easier, lower = harder."
+		},
+		"fw-ding-volume": {
+			"type": "float",
+			"default": 0.6,
+			"min": 0.0,
+			"max": 1.0,
+			"name": "Ding Volume",
 			"control": {
 				"slider": true,
 				"slider-step": 0.05
 			}
 		}
+	},
+	"resources": {
+		"files": [
+			"resources/ding.wav"
+		]
 	}
 }
