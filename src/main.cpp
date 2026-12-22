@@ -70,9 +70,9 @@ namespace {
     }
 
     // 1 tick = red, maxRange ticks or more = purple
-    ccColor3B windowColor(int window, int maxRange) {
+    ccColor3B windowColor(float window, int maxRange) {
         int m = std::max(2, maxRange);
-        float t = std::clamp(static_cast<float>(window - 1) / static_cast<float>(m - 1), 0.f, 1.f);
+        float t = std::clamp((window - 1.f) / static_cast<float>(m - 1), 0.f, 1.f);
         return hueColor(280.f * t);
     }
 
@@ -106,8 +106,9 @@ struct Config {
     ccColor3B color = {255, 255, 255};
 
     // frame window analysis
+    bool ultra = false;
     int minRange = 1;
-    int maxRange = 20;
+    int maxRange = 12;
     int maxSurvive = 240;
     int grace = 0;
     bool analyzeReleases = true;
@@ -139,8 +140,8 @@ struct Config {
     std::string overlaySignature() const {
         char buf[256];
         std::snprintf(
-            buf, sizeof(buf), "%d|%d|%d|%d|%d|%d|%d|%d|%d|%.3f|%.3f",
-            minRange, maxRange, showCircles, circlesAlways, labelsBeside, showPresses,
+            buf, sizeof(buf), "%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%.3f|%.3f",
+            ultra, minRange, maxRange, showCircles, circlesAlways, labelsBeside, showPresses,
             showReleases, showUnknown, showCapped, circleSize, circleLabelScale
         );
         return buf;
@@ -149,8 +150,8 @@ struct Config {
     std::string counterSignature() const {
         char buf[256];
         std::snprintf(
-            buf, sizeof(buf), "%d|%d|%d|%d|%d|%d|%.3f|%s",
-            minRange, maxRange, showPresses, showReleases, counterRight, showTotal,
+            buf, sizeof(buf), "%d|%d|%d|%d|%d|%d|%d|%.3f|%s",
+            ultra, minRange, maxRange, showPresses, showReleases, counterRight, showTotal,
             counterScale, buckets.c_str()
         );
         return buf;
@@ -188,8 +189,9 @@ static Config readConfig() {
     );
     c.color        = settingOr<ccColor3B>("color", ccColor3B{255, 255, 255});
 
+    c.ultra           = settingOr<bool>("ultra", false);
     c.minRange        = static_cast<int>(settingOr<int64_t>("fw-min", int64_t(1)));
-    c.maxRange        = static_cast<int>(settingOr<int64_t>("fw-max", int64_t(20)));
+    c.maxRange        = static_cast<int>(settingOr<int64_t>("max-frames", int64_t(12)));
     if (c.maxRange < c.minRange) std::swap(c.minRange, c.maxRange);
     c.maxSurvive      = static_cast<int>(settingOr<int64_t>("fw-max-survive", int64_t(240)));
     c.grace           = static_cast<int>(settingOr<int64_t>("fw-after-next", int64_t(0)));
@@ -281,9 +283,24 @@ struct InputEvent {
     bool earlyCapped = false;
     bool lateCapped = false;
 
+    // Ultra Precision results
+    int uStatus = 0;       // 0 = none, 1 = done
+    float uAvg = 0.f;      // average window over the previous click's possible timings
+    int uMin = 0;
+    int uMax = 0;
+    int viable = -1;       // how many of this input's frames keep the next click passable (-1 = not checked)
+
     int window() const { return early + late + 1; }
     bool capped() const { return earlyCapped || lateCapped; }
 };
+
+static std::vector<InputEvent> sortedByTick(std::vector<InputEvent> list) {
+    std::stable_sort(
+        list.begin(), list.end(),
+        [](InputEvent const& a, InputEvent const& b) { return a.tick < b.tick; }
+    );
+    return list;
+}
 
 static bool sameKey(InputEvent const& a, InputEvent const& b) {
     return a.button == b.button && a.flag == b.flag;
@@ -295,6 +312,46 @@ static size_t firstIndexAtOrAfter(std::vector<InputEvent> const& list, int tick)
         [](InputEvent const& e, int t) { return e.tick < t; }
     );
     return static_cast<size_t>(it - list.begin());
+}
+
+// The number shown for an input. With Ultra Precision it's the average over
+// the previous click's timings (with a range), minus any of this input's own
+// frames that would make the next click impossible.
+struct Shown {
+    bool valid = false;
+    bool over = false;
+    float value = 0.f;
+    int lo = 0;
+    int hi = 0;
+};
+
+static Shown shownWindow(InputEvent const& e, Config const& cfg) {
+    Shown s;
+    if (e.status != 1) return s;
+    s.valid = true;
+    bool useUltra = cfg.ultra && e.uStatus == 1;
+    float normal = e.capped() ? static_cast<float>(cfg.maxRange + 1) : static_cast<float>(e.window());
+    s.value = useUltra ? e.uAvg : normal;
+    s.lo = useUltra ? e.uMin : static_cast<int>(normal);
+    s.hi = useUltra ? e.uMax : static_cast<int>(normal);
+    if (cfg.ultra && e.viable >= 1 && !e.capped() && e.viable < e.window()) {
+        int cut = e.window() - e.viable;
+        s.value -= static_cast<float>(cut);
+        s.lo -= cut;
+        s.hi -= cut;
+    }
+    s.value = std::max(1.f, s.value);
+    s.lo = std::max(1, s.lo);
+    s.hi = std::max(1, s.hi);
+    s.over = (!useUltra && e.capped()) || s.value > static_cast<float>(cfg.maxRange);
+    return s;
+}
+
+static std::string formatWindow(float v) {
+    char buf[32];
+    if (std::abs(v - std::round(v)) < 0.05f) std::snprintf(buf, sizeof(buf), "%d", static_cast<int>(std::round(v)));
+    else std::snprintf(buf, sizeof(buf), "%.1f", v);
+    return buf;
 }
 
 // ---------------------------------------------------------------------------
@@ -376,12 +433,13 @@ public:
         std::filesystem::create_directories(Mod::get()->getSaveDir(), ec);
         std::ofstream out(runPath());
         if (!out) return;
-        out << "FW2 " << run.size() << "\n";
+        out << "FW3 " << run.size() << "\n";
         for (auto const& e : run) {
             out << e.tick << ' ' << (e.down ? 1 : 0) << ' ' << e.button << ' ' << (e.flag ? 1 : 0)
                 << ' ' << e.x << ' ' << e.y << ' ' << e.status << ' ' << e.early << ' ' << e.late
                 << ' ' << (e.earlyCapped ? 1 : 0) << ' ' << (e.lateCapped ? 1 : 0)
-                << ' ' << (e.holdMode ? 1 : 0) << "\n";
+                << ' ' << (e.holdMode ? 1 : 0)
+                << ' ' << e.uStatus << ' ' << e.uAvg << ' ' << e.uMin << ' ' << e.uMax << ' ' << e.viable << "\n";
         }
     }
 
@@ -392,8 +450,9 @@ public:
         std::string magic;
         size_t count = 0;
         in >> magic >> count;
-        if (magic != "FW1" && magic != "FW2") return;
-        bool v2 = magic == "FW2";
+        if (magic != "FW1" && magic != "FW2" && magic != "FW3") return;
+        bool v2 = magic == "FW2" || magic == "FW3";
+        bool v3 = magic == "FW3";
         for (size_t i = 0; i < count; ++i) {
             InputEvent e;
             int down = 0, flag = 0, ec = 0, lc = 0;
@@ -408,6 +467,9 @@ public:
                 int hm = 1;
                 if (!(in >> hm)) break;
                 e.holdMode = hm != 0;
+            }
+            if (v3) {
+                if (!(in >> e.uStatus >> e.uAvg >> e.uMin >> e.uMax >> e.viable)) break;
             }
             run.push_back(e);
         }
@@ -504,7 +566,7 @@ public:
     // analysis
     // -----------------------------------------------------------------------
 
-    enum class Phase { Advance, Baseline, Early, Late };
+    enum class Phase { Advance, Baseline, Early, Late, UltraAdvance, UltraPrep, UltraAlt };
 
     Phase phase = Phase::Advance;
     size_t cur = 0;
@@ -524,6 +586,49 @@ public:
     int savedLevelAttempts = 0;
     int savedLevelJumps = 0;
     int savedJumps = 0;
+
+    // --- Ultra Precision state
+    struct PSig {
+        float v[16] = {};
+        bool same(PSig const& o) const {
+            for (int i = 0; i < 16; ++i) {
+                if (std::abs(v[i] - o.v[i]) > 0.001f) return false;
+            }
+            return true;
+        }
+    };
+    struct SigResult {
+        PSig sig;
+        bool possible = false;
+        float value = 0.f;
+    };
+    struct WinResult {
+        bool possible = false;
+        bool capped = false;
+        int early = 0;
+        int late = 0;
+    };
+
+    bool ultraOn = false;
+    bool inUltra = false;
+    bool simError = false;
+    std::vector<size_t> ultraA;   // previous click
+    std::vector<size_t> ultraB;   // click being measured
+    size_t uIdx = 0;
+    std::vector<int> uOffsets;
+    size_t uAlt = 0;
+    std::vector<float> uSamples;
+    int uNotViable = 0;
+    bool uCanConverge = false;
+    int uSB = 0;
+    PSig uOrigSig;
+    std::vector<SigResult> uSigCache;
+    std::vector<InputEvent> uBase;        // run with the previous click moved (unsorted)
+    std::vector<InputEvent> uBaseSorted;
+    Ref<CheckpointObject> altCheckpoint;
+    int statUltraPairs = 0;
+    int statUltraReused = 0;
+    int statUltraImpossible = 0;
 
     bool isAnalyzable(size_t i) const {
         return run[i].down || (analyzeReleases && run[i].holdMode);
@@ -611,6 +716,9 @@ public:
         grace = std::max(0, cfg.grace);
         budgetMs = std::max(5, cfg.budgetMs);
         analyzeReleases = cfg.analyzeReleases;
+        ultraOn = cfg.ultra;
+        inUltra = false;
+        simError = false;
 
         for (auto& e : run) {
             e.status = 0;
@@ -618,6 +726,8 @@ public:
             e.late = 0;
             e.earlyCapped = false;
             e.lateCapped = false;
+            e.uStatus = 0;
+            e.viable = -1;
         }
         resultsVersion++;
 
@@ -722,13 +832,17 @@ public:
     }
 
     int restoreCheckpoint(PlayLayer* pl) {
+        return restoreFrom(pl, checkpoint, checkpointTick);
+    }
+
+    int restoreFrom(PlayLayer* pl, CheckpointObject* cp, int cpTick) {
         pl->removeAllCheckpoints();
-        if (checkpoint) pl->storeCheckpoint(checkpoint);
+        if (cp) pl->storeCheckpoint(cp);
         lastTick = -1;
         pl->resetLevel();
-        simTick = checkpointTick;
+        simTick = cpTick;
         statRestores++;
-        if (pl->m_player1) {
+        if (cp == static_cast<CheckpointObject*>(checkpoint) && pl->m_player1) {
             float dx = pl->m_player1->getPositionX() - checkpointPlayerX;
             float dy = pl->m_player1->getPositionY() - checkpointPlayerY;
             bool mismatch = std::abs(dx) > 0.01f || std::abs(dy) > 0.01f;
@@ -746,7 +860,11 @@ public:
 
     // 0 = survived, 1 = died, -1 = simulation error
     int runSim(PlayLayer* pl, std::vector<InputEvent> const& list, int horizon) {
-        int t = restoreCheckpoint(pl);
+        return runSimFrom(pl, checkpoint, checkpointTick, list, horizon);
+    }
+
+    int runSimFrom(PlayLayer* pl, CheckpointObject* cp, int cpTick, std::vector<InputEvent> const& list, int horizon) {
+        int t = restoreFrom(pl, cp, cpTick);
         injectList = &list;
         injectIdx = firstIndexAtOrAfter(list, t);
         simDied = false;
@@ -765,56 +883,66 @@ public:
 
     // Build testList with run[cur] moved by delta ticks. False if not possible.
     bool buildShift(int delta) {
-        auto const& e = run[cur];
+        return buildShiftOn(run, cur, delta, checkpointTick, testList, true);
+    }
+
+    // index of the release that belongs to the press at idx (or base.size())
+    static size_t matchingRelease(std::vector<InputEvent> const& base, size_t idx) {
+        for (size_t k = idx + 1; k < base.size(); ++k) {
+            if (sameKey(base[k], base[idx])) return base[k].down ? base.size() : k;
+        }
+        return base.size();
+    }
+
+    // Copy of base with base[idx] moved by delta ticks (a press takes its
+    // release with it). Neighbours are found by index, so base may be
+    // unsorted as long as each button's own inputs are in order.
+    bool buildShiftOn(
+        std::vector<InputEvent> const& base, size_t idx, int delta, int minTick,
+        std::vector<InputEvent>& out, bool sortOut
+    ) {
+        auto const& e = base[idx];
         int newTick = e.tick + delta;
-        if (newTick < checkpointTick) return false;
+        if (newTick < minTick) return false;
 
         constexpr int none = std::numeric_limits<int>::max();
-        testList = run;
+        out = base;
 
         if (e.down) {
-            // previous release of the same button
             int prevRelease = std::numeric_limits<int>::min();
-            for (size_t k = cur; k-- > 0;) {
-                if (sameKey(run[k], e)) {
-                    prevRelease = run[k].tick;
+            for (size_t k = idx; k-- > 0;) {
+                if (sameKey(base[k], e)) {
+                    prevRelease = base[k].tick;
                     break;
                 }
             }
             if (newTick <= prevRelease) return false;
 
-            // matching release moves with the press
-            size_t release = run.size();
-            for (size_t k = cur + 1; k < run.size(); ++k) {
-                if (sameKey(run[k], e)) {
-                    if (!run[k].down) release = k;
-                    break;
-                }
-            }
-            if (release < run.size()) {
+            size_t release = matchingRelease(base, idx);
+            if (release < base.size()) {
                 int nextPress = none;
-                for (size_t k = release + 1; k < run.size(); ++k) {
-                    if (sameKey(run[k], e)) {
-                        nextPress = run[k].tick;
+                for (size_t k = release + 1; k < base.size(); ++k) {
+                    if (sameKey(base[k], e)) {
+                        nextPress = base[k].tick;
                         break;
                     }
                 }
-                int newRelease = run[release].tick + delta;
+                int newRelease = base[release].tick + delta;
                 if (nextPress != none && newRelease >= nextPress) return false;
-                testList[release].tick = newRelease;
+                out[release].tick = newRelease;
             }
         } else {
             int press = std::numeric_limits<int>::min();
-            for (size_t k = cur; k-- > 0;) {
-                if (sameKey(run[k], e)) {
-                    press = run[k].tick;
+            for (size_t k = idx; k-- > 0;) {
+                if (sameKey(base[k], e)) {
+                    press = base[k].tick;
                     break;
                 }
             }
             int nextPress = none;
-            for (size_t k = cur + 1; k < run.size(); ++k) {
-                if (sameKey(run[k], e)) {
-                    nextPress = run[k].tick;
+            for (size_t k = idx + 1; k < base.size(); ++k) {
+                if (sameKey(base[k], e)) {
+                    nextPress = base[k].tick;
                     break;
                 }
             }
@@ -822,11 +950,8 @@ public:
             if (nextPress != none && newTick >= nextPress) return false;
         }
 
-        testList[cur].tick = newTick;
-        std::stable_sort(
-            testList.begin(), testList.end(),
-            [](InputEvent const& a, InputEvent const& b) { return a.tick < b.tick; }
-        );
+        out[idx].tick = newTick;
+        if (sortOut) out = sortedByTick(std::move(out));
         return true;
     }
 
@@ -834,12 +959,16 @@ public:
     // click of the same player (so later fixed inputs don't get blamed), but
     // never longer than maxSurvive ticks.
     int horizonFor(int delta) const {
-        auto const& e = run[cur];
+        return horizonOn(run, cur, delta);
+    }
+
+    int horizonOn(std::vector<InputEvent> const& base, size_t idx, int delta) const {
+        auto const& e = base[idx];
         int start = std::max(e.tick, e.tick + delta);
         int end = start + maxSurvive;
-        for (size_t k = cur + 1; k < run.size(); ++k) {
-            if (run[k].down && run[k].flag == e.flag) {
-                end = std::min(end, std::max(start + 4, run[k].tick + grace));
+        for (size_t k = idx + 1; k < base.size(); ++k) {
+            if (base[k].down && base[k].flag == e.flag) {
+                end = std::min(end, std::max(start + 4, base[k].tick + grace));
                 break;
             }
         }
@@ -858,7 +987,8 @@ public:
         }
         size_t next = nextAnalyzable(cur + 1);
         if (next >= run.size()) {
-            finish(pl, "");
+            if (ultraOn) startUltra(pl);
+            else finish(pl, "");
             return;
         }
         cur = next;
@@ -872,6 +1002,386 @@ public:
         }
     }
 
+
+    // =======================================================================
+    // Ultra Precision: re-measure each click for every other timing the
+    // previous click could have used.
+    // =======================================================================
+
+    float normalValue(InputEvent const& e) const {
+        return e.capped() ? static_cast<float>(cap + 1) : static_cast<float>(e.window());
+    }
+
+    static void fillPlayer(float* v, PlayerObject* p) {
+        if (!p) return;
+        v[0] = p->getPositionX();
+        v[1] = p->getPositionY();
+        v[2] = static_cast<float>(p->m_yVelocity);
+        v[3] = p->getRotation();
+        int flags = (p->m_isShip ? 1 : 0) | (p->m_isBird ? 2 : 0) | (p->m_isBall ? 4 : 0) |
+                    (p->m_isDart ? 8 : 0) | (p->m_isRobot ? 16 : 0) | (p->m_isSpider ? 32 : 0) |
+                    (p->m_isSwing ? 64 : 0) | (p->m_isUpsideDown ? 128 : 0) |
+                    (p->m_isOnGround ? 256 : 0) | (p->m_isSideways ? 512 : 0) |
+                    (p->m_isGoingLeft ? 1024 : 0) | (p->m_isDashing ? 2048 : 0);
+        v[4] = static_cast<float>(flags);
+        v[5] = p->m_vehicleSize;
+        v[6] = p->m_playerSpeed;
+    }
+
+    PSig playerSig(PlayLayer* pl) const {
+        PSig s;
+        fillPlayer(s.v, pl->m_player1);
+        if (pl->m_gameState.m_isDualMode) fillPlayer(s.v + 8, pl->m_player2);
+        return s;
+    }
+
+    void startUltra(PlayLayer* pl) {
+        inUltra = true;
+        ultraA.clear();
+        ultraB.clear();
+        statUltraPairs = 0;
+        statUltraReused = 0;
+        statUltraImpossible = 0;
+
+        // every analyzed input starts with its normal result
+        for (auto& e : run) {
+            e.viable = -1;
+            if (e.status == 1) {
+                e.uStatus = 1;
+                e.uAvg = normalValue(e);
+                e.uMin = e.uMax = static_cast<int>(e.uAvg);
+            } else {
+                e.uStatus = 0;
+            }
+        }
+
+        // pairs: previous counted input of the same player -> this input
+        for (size_t b = 0; b < run.size(); ++b) {
+            if (!isAnalyzable(b) || run[b].status != 1 || run[b].capped()) continue;
+            size_t a = b;
+            bool found = false;
+            while (a-- > 0) {
+                if (isAnalyzable(a) && run[a].flag == run[b].flag) {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found || run[a].status != 1) continue;
+            if (run[a].early + run[a].late == 0) continue; // nothing to vary
+            ultraA.push_back(a);
+            ultraB.push_back(b);
+        }
+
+        log::info("[FW] ultra start: {} pairs to check", ultraB.size());
+        if (ultraB.empty()) {
+            finish(pl, "");
+            return;
+        }
+
+        progressDone = 0;
+        progressTotal = ultraB.size();
+        uIdx = 0;
+
+        // start again from the beginning of the level
+        pl->removeAllCheckpoints();
+        checkpoint = static_cast<CheckpointObject*>(nullptr);
+        checkpointTick = -1;
+        lastTick = -1;
+        pl->resetLevel();
+        simTick = currentTick(pl);
+        injectList = &run;
+        injectIdx = firstIndexAtOrAfter(run, simTick);
+        pendingHolds.clear();
+        phase = Phase::UltraAdvance;
+    }
+
+    void nextUltra(PlayLayer* pl) {
+        progressDone++;
+        uIdx++;
+        if (uIdx >= ultraB.size()) {
+            finish(pl, "");
+            return;
+        }
+        int target = checkpointTicks[ultraA[uIdx]];
+        if (target != checkpointTick) {
+            int t = restoreCheckpoint(pl);
+            injectList = &run;
+            injectIdx = firstIndexAtOrAfter(run, t);
+            phase = Phase::UltraAdvance;
+        } else {
+            phase = Phase::UltraPrep;
+        }
+    }
+
+    // test the click at index b of base placed on absolute tick T
+    // 0 = survived, 1 = died, -2 = not allowed (would pass a neighbour), -1 = error
+    int testAt(PlayLayer* pl, std::vector<InputEvent> const& base, size_t b, int T, CheckpointObject* cp, int cpTick) {
+        int delta = T - base[b].tick;
+        if (!buildShiftOn(base, b, delta, cpTick, testList, true)) return -2;
+        int r = runSimFrom(pl, cp, cpTick, testList, horizonOn(base, b, delta));
+        if (r < 0) simError = true;
+        return r;
+    }
+
+    // walk outward from the anchor in one direction; returns safe distance
+    int expandSide(
+        PlayLayer* pl, std::vector<InputEvent> const& base, size_t b, int anchor, int dir,
+        int guess, int limit, CheckpointObject* cp, int cpTick, bool& capped
+    ) {
+        auto safeAt = [&](int d) { return testAt(pl, base, b, anchor + dir * d, cp, cpTick); };
+        auto walkOut = [&](int from) {
+            int d = from;
+            while (true) {
+                if (d >= limit) {
+                    capped = true;
+                    return d;
+                }
+                int r = safeAt(d + 1);
+                if (simError) return d;
+                if (r != 0) return d;
+                d++;
+            }
+        };
+        if (limit <= 0) {
+            capped = true;
+            return 0;
+        }
+        if (guess >= 1 && guess <= limit) {
+            // start at the edge normal mode found
+            int r = safeAt(guess);
+            if (simError) return 0;
+            if (r == 0) {
+                if (guess >= limit) {
+                    capped = true;
+                    return guess;
+                }
+                int r2 = safeAt(guess + 1);
+                if (simError) return guess;
+                if (r2 != 0) return guess;
+                return walkOut(guess + 1);
+            }
+            for (int d = guess - 1; d >= 1; --d) {
+                int ri = safeAt(d);
+                if (simError) return 0;
+                if (ri == 0) return d;
+            }
+            return 0;
+        }
+        return walkOut(0);
+    }
+
+    WinResult findWindow(
+        PlayLayer* pl, std::vector<InputEvent> const& base, size_t b, int prevShift,
+        CheckpointObject* cp, int cpTick
+    ) {
+        WinResult res;
+        int t0 = run[b].tick;
+
+        // find a tick that works: original tick, then shifted like the
+        // previous click, then spreading outward
+        std::vector<int> cands;
+        auto addCand = [&](int t) {
+            if (t < cpTick) return;
+            if (std::find(cands.begin(), cands.end(), t) == cands.end()) cands.push_back(t);
+        };
+        addCand(t0);
+        addCand(t0 + prevShift);
+        for (int k = 1; k <= cap; ++k) {
+            addCand(t0 - k);
+            addCand(t0 + k);
+            addCand(t0 + prevShift - k);
+            addCand(t0 + prevShift + k);
+        }
+        int anchor = 0;
+        bool found = false;
+        for (int t : cands) {
+            int r = testAt(pl, base, b, t, cp, cpTick);
+            if (simError) return res;
+            if (r == 0) {
+                anchor = t;
+                found = true;
+                break;
+            }
+        }
+        if (!found) return res;
+        res.possible = true;
+
+        bool cappedE = false, cappedL = false;
+        res.early = expandSide(pl, base, b, anchor, -1, run[b].early, cap, cp, cpTick, cappedE);
+        if (simError) return res;
+        res.late = expandSide(pl, base, b, anchor, 1, run[b].late, cap - res.early, cp, cpTick, cappedL);
+        if (simError) return res;
+        res.capped = cappedE || cappedL || res.early + res.late + 1 > cap;
+        return res;
+    }
+
+    void finalizeUltraPair() {
+        size_t a = ultraA[uIdx];
+        size_t b = ultraB[uIdx];
+        auto& eb = run[b];
+        float sum = 0.f, lo = 1e9f, hi = 0.f;
+        for (float v : uSamples) {
+            sum += v;
+            lo = std::min(lo, v);
+            hi = std::max(hi, v);
+        }
+        if (!uSamples.empty()) {
+            eb.uStatus = 1;
+            eb.uAvg = sum / static_cast<float>(uSamples.size());
+            eb.uMin = static_cast<int>(lo);
+            eb.uMax = static_cast<int>(hi);
+        }
+        run[a].viable = std::max(1, run[a].window() - uNotViable);
+        if (progressDone < 40) {
+            log::info(
+                "[FW] ultra #{} (prev #{}): normal {} -> avg {:.2f} range {}-{} from {} timings, prev viable {}/{}",
+                b, a, normalValue(eb), eb.uAvg, eb.uMin, eb.uMax, uSamples.size(), run[a].viable, run[a].window()
+            );
+        }
+    }
+
+    void ultraUnit(PlayLayer* pl) {
+        switch (phase) {
+            case Phase::UltraAdvance: {
+                int target = checkpointTicks[ultraA[uIdx]];
+                if (simTick >= target) {
+                    takeCheckpoint(pl);
+                    if (!checkpoint) {
+                        finish(pl, "Couldn't create a practice checkpoint.");
+                        return;
+                    }
+                    phase = Phase::UltraPrep;
+                    return;
+                }
+                simDied = false;
+                simEnd = false;
+                if (!stepTick(pl)) {
+                    finish(pl, "The game stopped advancing during Ultra Precision.");
+                    return;
+                }
+                if (simDied || simEnd || pl->m_levelEndAnimationStarted) {
+                    finish(pl, "The replay went out of sync during Ultra Precision.");
+                    return;
+                }
+                return;
+            }
+            case Phase::UltraPrep: {
+                size_t a = ultraA[uIdx];
+                size_t b = ultraB[uIdx];
+                uOffsets.clear();
+                for (int o = -run[a].early; o <= run[a].late; ++o) {
+                    if (o != 0) uOffsets.push_back(o);
+                }
+                uAlt = 0;
+                uSamples.clear();
+                uSamples.push_back(normalValue(run[b])); // the timing you actually used
+                uNotViable = 0;
+                uSigCache.clear();
+
+                // latest tick the moved previous click can touch
+                int aMax = run[a].tick + run[a].late;
+                if (run[a].down) {
+                    size_t r = matchingRelease(run, a);
+                    if (r < run.size()) aMax = std::max(aMax, run[r].tick + run[a].late);
+                }
+                uSB = run[b].tick - cap - 1;
+                uCanConverge = uSB > aMax + 1 && uSB > checkpointTick;
+                if (uCanConverge) {
+                    // where the original run is just before this click
+                    restoreCheckpoint(pl);
+                    injectList = &run;
+                    injectIdx = firstIndexAtOrAfter(run, simTick);
+                    simDied = false;
+                    simEnd = false;
+                    while (simTick < uSB) {
+                        if (!stepTick(pl)) {
+                            finish(pl, "The game stopped advancing during Ultra Precision.");
+                            return;
+                        }
+                        if (simDied || simEnd) break;
+                    }
+                    if (simDied || simEnd) uCanConverge = false;
+                    else uOrigSig = playerSig(pl);
+                }
+                phase = Phase::UltraAlt;
+                return;
+            }
+            case Phase::UltraAlt: {
+                if (uAlt >= uOffsets.size()) {
+                    finalizeUltraPair();
+                    nextUltra(pl);
+                    return;
+                }
+                size_t a = ultraA[uIdx];
+                size_t b = ultraB[uIdx];
+                int o = uOffsets[uAlt++];
+                if (!buildShiftOn(run, a, o, checkpointTick, uBase, false)) return;
+                uBaseSorted = sortedByTick(uBase);
+
+                CheckpointObject* fromCp = checkpoint;
+                int fromTick = checkpointTick;
+                PSig sig;
+                if (uCanConverge) {
+                    restoreCheckpoint(pl);
+                    injectList = &uBaseSorted;
+                    injectIdx = firstIndexAtOrAfter(uBaseSorted, simTick);
+                    simDied = false;
+                    simEnd = false;
+                    while (simTick < uSB) {
+                        if (!stepTick(pl)) {
+                            finish(pl, "The game stopped advancing during Ultra Precision.");
+                            return;
+                        }
+                        if (simDied || simEnd) break;
+                    }
+                    if (simDied) {
+                        uNotViable++;
+                        statUltraImpossible++;
+                        return;
+                    }
+                    sig = playerSig(pl);
+                    if (sig.same(uOrigSig)) {
+                        // same spot as your real run: same result, no tests needed
+                        uSamples.push_back(normalValue(run[b]));
+                        statUltraReused++;
+                        return;
+                    }
+                    for (auto const& c : uSigCache) {
+                        if (c.sig.same(sig)) {
+                            if (c.possible) uSamples.push_back(c.value);
+                            else uNotViable++;
+                            statUltraReused++;
+                            return;
+                        }
+                    }
+                    altCheckpoint = pl->createCheckpoint();
+                    if (altCheckpoint) {
+                        fromCp = altCheckpoint;
+                        fromTick = simTick;
+                    }
+                }
+
+                simError = false;
+                WinResult w = findWindow(pl, uBase, b, o, fromCp, fromTick);
+                if (simError) {
+                    finish(pl, "The game stopped advancing during Ultra Precision.");
+                    return;
+                }
+                statUltraPairs++;
+                float value = w.capped ? static_cast<float>(cap + 1) : static_cast<float>(w.early + w.late + 1);
+                if (w.possible) uSamples.push_back(value);
+                else {
+                    uNotViable++;
+                    statUltraImpossible++;
+                }
+                if (uCanConverge) uSigCache.push_back({sig, w.possible, value});
+                return;
+            }
+            default:
+                return;
+        }
+    }
+
     void markRestUnknown(size_t from) {
         for (size_t i = from; i < run.size(); ++i) {
             if (isAnalyzable(i) && run[i].status == 0) run[i].status = 2;
@@ -879,6 +1389,10 @@ public:
     }
 
     void workUnit(PlayLayer* pl) {
+        if (phase == Phase::UltraAdvance || phase == Phase::UltraPrep || phase == Phase::UltraAlt) {
+            ultraUnit(pl);
+            return;
+        }
         switch (phase) {
             case Phase::Advance: {
                 if (simTick >= checkpointTicks[cur]) {
@@ -1007,6 +1521,7 @@ public:
 
         pl->removeAllCheckpoints();
         checkpoint = static_cast<CheckpointObject*>(nullptr);
+        altCheckpoint = static_cast<CheckpointObject*>(nullptr);
         checkpointTick = -1;
         if (!wasPractice) pl->togglePracticeMode(false);
         lastTick = -1;
@@ -1030,8 +1545,9 @@ public:
         for (auto const& e : run) {
             if (e.status == 1) {
                 ok++;
-                if (e.capped() || e.window() > cfg.maxRange) over++;
-                else if (e.window() >= cfg.minRange) tight++;
+                auto sw = shownWindow(e, cfg);
+                if (sw.over) over++;
+                else if (sw.value >= static_cast<float>(cfg.minRange)) tight++;
             }
             if (e.status == 2) unknown++;
         }
@@ -1047,6 +1563,16 @@ public:
             statRestores, statRestoreMismatch
         );
         msg += buf;
+        if (inUltra) {
+            std::snprintf(
+                buf, sizeof(buf), "\nUltra: %zu clicks | %d timings tested | %d reused | %d break the next click",
+                ultraB.size(), statUltraPairs, statUltraReused, statUltraImpossible
+            );
+            msg += buf;
+        } else if (ultraOn) {
+            msg += "\nUltra Precision didn't run.";
+        }
+        inUltra = false;
         log::info("[FW] {}", msg);
         // pause so the level doesn't start playing behind the popup
         if (!pl->m_isPaused) pl->pauseGame(false);
@@ -1061,6 +1587,8 @@ public:
         pendingHolds.clear();
         inSim = false;
         checkpoint = static_cast<CheckpointObject*>(nullptr);
+        altCheckpoint = static_cast<CheckpointObject*>(nullptr);
+        inUltra = false;
         recording = false;
         replaying = false;
     }
@@ -1081,7 +1609,7 @@ public:
     }
 
     // 1 frame = low ding, maxRange frames = high ding (snapped to semitones)
-    void play(int window, int maxRange, float volume) {
+    void play(float window, int maxRange, float volume) {
         auto engine = FMODAudioEngine::sharedEngine();
         if (!engine || !engine->m_system) return;
         if (!m_tried) {
@@ -1095,7 +1623,7 @@ public:
         if (!m_sound) return;
 
         int m = std::max(2, maxRange);
-        float t = std::clamp(static_cast<float>(window - 1) / static_cast<float>(m - 1), 0.f, 1.f);
+        float t = std::clamp((window - 1.f) / static_cast<float>(m - 1), 0.f, 1.f);
         float semitones = std::round(-12.f + 24.f * t);
         float pitch = std::pow(2.f, semitones / 12.f);
 
@@ -1120,9 +1648,9 @@ static bool passesTypeFilter(InputEvent const& e, Config const& cfg) {
 
 // analyzed, within the frame range and not filtered out
 static bool isCountable(InputEvent const& e, Config const& cfg) {
-    if (e.status != 1 || !passesTypeFilter(e, cfg)) return false;
-    int w = e.window();
-    return !e.capped() && w >= cfg.minRange && w <= cfg.maxRange;
+    if (!passesTypeFilter(e, cfg)) return false;
+    auto s = shownWindow(e, cfg);
+    return s.valid && !s.over && s.value >= static_cast<float>(cfg.minRange);
 }
 
 // ---------------------------------------------------------------------------
@@ -1162,17 +1690,19 @@ public:
             if (!passesTypeFilter(e, cfg)) continue;
 
             std::string text;
+            std::string rangeText;
             ccColor3B color;
             if (e.status == 1) {
-                int w = e.window();
-                if (w < cfg.minRange) continue;
-                if (e.capped() || w > cfg.maxRange) {
+                auto sw = shownWindow(e, cfg);
+                if (sw.over) {
                     if (!cfg.showCapped) continue;
                     text = ">" + std::to_string(cfg.maxRange);
                     color = ccColor3B{110, 110, 110};
                 } else {
-                    text = std::to_string(w);
-                    color = windowColor(w, cfg.maxRange);
+                    if (sw.value < static_cast<float>(cfg.minRange)) continue;
+                    text = formatWindow(sw.value);
+                    if (sw.lo != sw.hi) rangeText = std::to_string(sw.lo) + "-" + std::to_string(sw.hi);
+                    color = windowColor(sw.value, cfg.maxRange);
                 }
             } else if (e.status == 2) {
                 if (!cfg.showUnknown) continue;
@@ -1205,6 +1735,17 @@ public:
                 label->setPosition(CCPoint(0.f, e.down ? offset + 3.f : -offset - 3.f));
             }
             node->addChild(label);
+
+            if (!rangeText.empty()) {
+                // Ultra Precision range, small, under the number
+                auto range = CCLabelBMFont::create(rangeText.c_str(), "bigFont.fnt");
+                range->setScale(cfg.circleLabelScale * 0.6f);
+                range->setColor(color);
+                range->setAnchorPoint(label->getAnchorPoint());
+                float lh = label->getContentSize().height * cfg.circleLabelScale;
+                range->setPosition(label->getPosition() - CCPoint(0.f, lh * 0.75f));
+                node->addChild(range);
+            }
 
             node->setVisible(m_always);
             this->addChild(node);
@@ -1331,9 +1872,10 @@ public:
         setTotal();
     }
 
-    void add(int window) {
+    // a bucket like 3-4 holds everything above 2 up to 4 (so 2.5 counts as 3-4)
+    void add(float window) {
         for (size_t i = 0; i < m_buckets.size(); ++i) {
-            if (window >= m_buckets[i].first && window <= m_buckets[i].second) {
+            if (window > static_cast<float>(m_buckets[i].first - 1) && window <= static_cast<float>(m_buckets[i].second)) {
                 m_counts[i]++;
                 setLine(i);
                 break;
@@ -1458,10 +2000,12 @@ protected:
         auto const& e = fw.run[index];
         if (m_overlay) m_overlay->reveal(index, live);
         if (!isCountable(e, m_config)) return;
-        int w = e.window();
+        auto sw = shownWindow(e, m_config);
+        float w = sw.value;
         m_tally->add(w);
 
-        std::string text = std::to_string(w) + (w == 1 ? " frame" : " frames");
+        std::string text = formatWindow(w) + (w <= 1.f ? " frame" : " frames");
+        if (sw.lo != sw.hi) text += " (" + std::to_string(sw.lo) + "-" + std::to_string(sw.hi) + ")";
         m_lastLabel->setString(text.c_str());
         m_lastLabel->setColor(windowColor(w, m_config.maxRange));
 
@@ -1561,7 +2105,8 @@ public:
             char buf[160];
             size_t total = std::max<size_t>(1, fw.progressTotal);
             std::snprintf(
-                buf, sizeof(buf), "Analyzing frame windows...\n%zu / %zu  (%d%%)\nPress Esc to cancel",
+                buf, sizeof(buf), "%s\n%zu / %zu  (%d%%)\nPress Esc to cancel",
+                fw.inUltra ? "Ultra Precision..." : "Analyzing frame windows...",
                 fw.progressDone, fw.progressTotal,
                 static_cast<int>(100.0 * static_cast<double>(fw.progressDone) / static_cast<double>(total))
             );
