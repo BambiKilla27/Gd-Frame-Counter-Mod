@@ -5,10 +5,24 @@
 	},
 	"id": "local.frame-counter",
 	"name": "Frame Counter & Windows",
-	"version": "v2.2.1",
+	"version": "v2.3.0",
 	"developer": "You",
-	"description": "Frame counter plus frame-window analysis: record a run, analyze it, and replay it with circles showing how many frames each click had.",
+	"description": "Frame counter plus frame-window analysis: record a run, analyze it, and replay it with circles showing how many frames each click had. Optional Ultra Precision mode.",
 	"settings": {
+		"ultra": {
+			"type": "bool",
+			"default": false,
+			"name": "Ultra Precision",
+			"description": "After the normal analysis, re-checks every click for each other timing the click before it could have used. Shows the average with a range (like 4.2, 3-5), and removes frames from a click when they would make the next click impossible. Takes noticeably longer - lower Max Frames to speed it up."
+		},
+		"max-frames": {
+			"type": "int",
+			"default": 12,
+			"min": 1,
+			"max": 240,
+			"name": "Max Frames",
+			"description": "Timings up to this many frames are shown and counted. The analysis stops counting here, so lower = faster (especially with Ultra Precision)."
+		},
 		"display-title": {
 			"type": "title",
 			"name": "What to show"
@@ -123,14 +137,6 @@
 			"max": 240,
 			"name": "Range: Min Frames",
 			"description": "Only show and count timings with at least this many frames."
-		},
-		"fw-max": {
-			"type": "int",
-			"default": 20,
-			"min": 1,
-			"max": 240,
-			"name": "Range: Max Frames",
-			"description": "Only show and count timings with at most this many frames. The analysis also stops counting here, so lower = faster."
 		},
 		"fw-analysis-title": {
 			"type": "title",
