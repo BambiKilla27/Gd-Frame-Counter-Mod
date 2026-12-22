@@ -5,7 +5,7 @@
 	},
 	"id": "local.frame-counter",
 	"name": "Frame Counter & Windows",
-	"version": "v2.3.0",
+	"version": "v2.3.1",
 	"developer": "You",
 	"description": "Frame counter plus frame-window analysis: record a run, analyze it, and replay it with circles showing how many frames each click had. Optional Ultra Precision mode.",
 	"settings": {
@@ -162,7 +162,7 @@
 			"type": "bool",
 			"default": true,
 			"name": "Analyze Releases",
-			"description": "Also find frame windows for releases in ship, wave, robot and swing."
+			"description": "Also find frame windows for releases in ship, wave and robot."
 		},
 		"fw-speed": {
 			"type": "int",
@@ -220,7 +220,7 @@
 			"type": "bool",
 			"default": true,
 			"name": "Show Releases",
-			"description": "Releases are drawn as hollow rings. Only releases in ship, wave, robot and swing count, since releasing doesn't matter in the other modes."
+			"description": "Releases are drawn as hollow rings. Only releases in ship, wave and robot count, since releasing doesn't matter in the other modes."
 		},
 		"fw-show-unknown": {
 			"type": "bool",
