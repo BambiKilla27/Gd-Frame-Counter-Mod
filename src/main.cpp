@@ -274,7 +274,7 @@ struct InputEvent {
     bool flag = false;     // 3rd handleButton argument, passed back unchanged
     float x = 0.f;         // player position when the input happened
     float y = 0.f;
-    bool holdMode = true;  // player was in a mode where releasing matters (ship, wave, robot, swing)
+    bool holdMode = true;  // player was in a mode where releasing matters (ship, wave, robot)
 
     // analysis results
     int status = 0;        // 0 = not analyzed, 1 = analyzed, 2 = unknown (desync)
@@ -497,7 +497,7 @@ public:
 
     static bool releaseMatters(PlayerObject* p) {
         if (!p) return true;
-        return p->m_isShip || p->m_isDart || p->m_isRobot || p->m_isSwing;
+        return p->m_isShip || p->m_isDart || p->m_isRobot;
     }
 
     void recordInput(PlayLayer* pl, bool down, int button, bool flag) {
@@ -609,6 +609,9 @@ public:
         int late = 0;
     };
 
+    bool recovering = false;    // currently re-replaying from the level start after a desync
+    int statRecoveries = 0;
+
     bool ultraOn = false;
     bool inUltra = false;
     bool simError = false;
@@ -674,12 +677,14 @@ public:
         }
 
         // checkpoint for each input: a bit before its earliest possible shift,
-        // preferably at a moment where nothing is held
+        // at a moment where nothing is held (looking back up to 10 seconds).
+        // Restoring a checkpoint in the middle of a hold needs an extra
+        // press, which can change what happens (e.g. swing, robot, orbs).
         checkpointTicks.assign(run.size(), startTick);
         for (size_t i = 0; i < run.size(); ++i) {
             int base = std::max(startTick, run[i].tick - cap - 2);
             int chosen = base;
-            for (int c = base; c >= startTick && c >= base - 240; --c) {
+            for (int c = base; c >= startTick && c >= base - 2400; --c) {
                 if (!heldAtTick(c)) {
                     chosen = c;
                     break;
@@ -691,6 +696,11 @@ public:
         for (size_t i = run.size(); i-- > 1;) {
             checkpointTicks[i - 1] = std::min(checkpointTicks[i - 1], checkpointTicks[i]);
         }
+        int held = 0;
+        for (size_t i = 0; i < run.size(); ++i) {
+            if (heldAtTick(checkpointTicks[i])) held++;
+        }
+        log::info("[FW] checkpoints: {} of {} inputs still need one in the middle of a hold", held, run.size());
     }
 
     void startAnalysis(PlayLayer* pl) {
@@ -719,6 +729,8 @@ public:
         ultraOn = cfg.ultra;
         inUltra = false;
         simError = false;
+        recovering = false;
+        statRecoveries = 0;
 
         for (auto& e : run) {
             e.status = 0;
@@ -1250,6 +1262,7 @@ public:
                         finish(pl, "Couldn't create a practice checkpoint.");
                         return;
                     }
+                    recovering = false;
                     phase = Phase::UltraPrep;
                     return;
                 }
@@ -1259,6 +1272,7 @@ public:
                     finish(pl, "The game stopped advancing during Ultra Precision.");
                     return;
                 }
+                if (simDied && tryRecover(pl)) return;
                 if (simDied || simEnd || pl->m_levelEndAnimationStarted) {
                     finish(pl, "The replay went out of sync during Ultra Precision.");
                     return;
@@ -1382,6 +1396,27 @@ public:
         }
     }
 
+    // The replay from a checkpoint died. Try once more by replaying the run
+    // from the very start of the level (slower, but no checkpoint involved).
+    bool tryRecover(PlayLayer* pl) {
+        if (recovering) return false;
+        recovering = true;
+        statRecoveries++;
+        log::info("[FW] replay died at tick {} after checkpoint {} - replaying from the level start", simTick, checkpointTick);
+        pl->removeAllCheckpoints();
+        checkpoint = static_cast<CheckpointObject*>(nullptr);
+        checkpointTick = -1;
+        lastTick = -1;
+        pl->resetLevel();
+        simTick = currentTick(pl);
+        injectList = &run;
+        injectIdx = firstIndexAtOrAfter(run, simTick);
+        pendingHolds.clear();
+        simDied = false;
+        simEnd = false;
+        return true;
+    }
+
     void markRestUnknown(size_t from) {
         for (size_t i = from; i < run.size(); ++i) {
             if (isAnalyzable(i) && run[i].status == 0) run[i].status = 2;
@@ -1401,6 +1436,7 @@ public:
                         finish(pl, "Couldn't create a practice checkpoint.");
                         return;
                     }
+                    recovering = false;
                     phase = Phase::Baseline;
                     return;
                 }
@@ -1411,6 +1447,7 @@ public:
                     return;
                 }
                 if (simDied) {
+                    if (tryRecover(pl)) return;
                     markRestUnknown(cur);
                     char buf[128];
                     std::snprintf(buf, sizeof(buf), "The replay died at tick %d (desync).", simTick);
@@ -1558,9 +1595,9 @@ public:
             buf, sizeof(buf),
             "\nAnalyzed: %d | in range: %d | over max: %d | unknown: %d"
             "\nTests: %d | deaths: %d | ticks: %lld | %.1fs"
-            "\nRestores: %d (moved: %d)",
+            "\nRestores: %d (moved: %d) | re-synced: %d",
             ok, tight, over, unknown, statTests, statDeaths, statTicks, secs,
-            statRestores, statRestoreMismatch
+            statRestores, statRestoreMismatch, statRecoveries
         );
         msg += buf;
         if (inUltra) {
